@@ -16,9 +16,9 @@ jobs:
       matrix:
         include:
           - arch: linux-amd64
-            runner: ubuntu-22.04
+            runner: ubuntu-24.04
           - arch: linux-arm64
-            runner: ubuntu-22.04-arm
+            runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
     steps:
@@ -28,8 +28,8 @@ jobs:
           submodules: recursive
           persist-credentials: false
       - name: Install pinned Rust
-        run: rustup toolchain install 1.90.0 --profile minimal
+        run: rustup toolchain install 1.100.1 --profile minimal
       - name: Validate locked dependencies and compile tests
-        run: cargo +1.90.0 test --locked --all-targets --all-features
+        run: cargo +1.100.1 test --locked --all-targets --all-features
       - name: Compile release binaries without publishing
-        run: cargo +1.90.0 build --locked --release --bins --all-features
+        run: cargo +1.100.1 build --locked --release --bins --all-features
