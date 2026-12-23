@@ -1,3 +1,5 @@
+> Historical downstream translation (v0.1.2). Retained as reference; see README.md for current integration status. Do not treat this document as verified deployment guidance.
+
 
 # About this repository
 
