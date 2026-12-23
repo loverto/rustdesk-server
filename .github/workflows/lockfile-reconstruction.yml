@@ -1,0 +1,32 @@
+name: Lockfile reconstruction review
+'on':
+  push:
+    branches: [lockfile-review-v1.1.16]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  reconstruct:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout exact candidate
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Install pinned current Rust
+        run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Reconcile workspace lockfile for review only
+        run: |
+          cargo +1.100.1 update --workspace
+          cargo +1.100.1 metadata --locked --format-version 1 > /dev/null
+          git diff --stat -- Cargo.lock
+          sha256sum Cargo.lock
+      - name: Store proposed lockfile for review
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: proposed-cargo-lock
+          path: Cargo.lock
+          if-no-files-found: error
+          retention-days: 2
