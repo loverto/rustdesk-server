@@ -1,0 +1,35 @@
+name: Integration validation
+'on':
+  push:
+    branches: [integration-review-v1.1.16]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: integration-validation-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  compile-and-test:
+    name: Compile and test (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: linux-amd64
+            runner: ubuntu-22.04
+          - arch: linux-arm64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    steps:
+      - name: Checkout exact candidate
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Install pinned Rust
+        run: rustup toolchain install 1.90.0 --profile minimal
+      - name: Validate locked dependencies and compile tests
+        run: cargo +1.90.0 test --locked --all-targets --all-features
+      - name: Compile release binaries without publishing
+        run: cargo +1.90.0 build --locked --release --bins --all-features
