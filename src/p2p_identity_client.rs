@@ -6,6 +6,7 @@
 #![cfg(unix)]
 
 use hbb_common::tokio::{
+    self,
     io::{AsyncReadExt, AsyncWriteExt},
     net::UnixStream,
     time::{timeout, Duration},
@@ -135,7 +136,7 @@ mod tests {
         assert!(!safe_token("invalid token"));
     }
 
-    #[hbb_common::tokio::test]
+    #[tokio::test]
     async fn private_socket_identity_roundtrip(){
         let dir=PrivateDir::new();
         let path=dir.0.join("identity.sock");
