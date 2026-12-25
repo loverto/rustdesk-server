@@ -5,3 +5,5 @@ mod database;
 mod peer;
 mod version;
 pub mod jwt;
+#[cfg(unix)]
+mod p2p_identity_client;
