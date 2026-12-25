@@ -29,3 +29,28 @@ jobs:
         run: |
           rustc +1.100.1 --edition=2021 --test src/p2p_admission.rs -o /tmp/p2p_admission
           /tmp/p2p_admission
+
+  schema:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout candidate
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Checkout existing open-source server schema
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: rustdesk/hbb_common
+          ref: d6b14975ffd35ed63528617a53795c479a6eaf13
+          path: _schema_server
+          persist-credentials: false
+      - name: Checkout stock open-source client schema
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: rustdesk/hbb_common
+          ref: 4aa4ed26519b15ede45ca3fa5b955c687b4cd3ae
+          path: _schema_client
+          persist-credentials: false
+      - name: Check existing-client protocol contract
+        run: python3 tests/p2p_schema_contract.py _schema_server/protos/rendezvous.proto _schema_client/protos/rendezvous.proto
