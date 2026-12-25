@@ -54,3 +54,23 @@ jobs:
           persist-credentials: false
       - name: Check existing-client protocol contract
         run: python3 tests/p2p_schema_contract.py _schema_server/protos/rendezvous.proto _schema_client/protos/rendezvous.proto
+
+  server-regression:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    steps:
+      - name: Checkout exact server candidate
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Install pinned Rust
+        run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Compile and test existing server integration
+        run: cargo +1.100.1 test --locked --all-targets --all-features
+      - name: Compile both server release binaries without publication
+        run: cargo +1.100.1 build --locked --release --bins --all-features
