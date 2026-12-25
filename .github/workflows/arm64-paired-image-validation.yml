@@ -1,0 +1,163 @@
+name: ARM64 paired image validation
+on:
+  push:
+    branches: [arm64-image-validation-20261225]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build-and-smoke:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 55
+    steps:
+      - name: Checkout reviewed Server source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Checkout reviewed API source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: loverto/rustdesk-api
+          ref: 01b548822e4ce768db826140f31ee300c7e0333b
+          path: paired-api
+          persist-credentials: false
+      - name: Checkout pinned upstream management UI
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: lejianwen/rustdesk-api-web
+          ref: 3998c2a9213fcd047252776d0f0db33e6717026c
+          path: paired-web
+          persist-credentials: false
+      - name: Verify source and toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          git diff --exit-code 05066ba6c36051bb5e6728d2352c7541c7b15255 HEAD -- . ':!.github/workflows/arm64-paired-image-validation.yml'
+          test "$(git -C paired-api rev-parse HEAD)" = 01b548822e4ce768db826140f31ee300c7e0333b
+          test "$(git -C paired-web rev-parse HEAD)" = 3998c2a9213fcd047252776d0f0db33e6717026c
+          sudo apt-get update -q
+          sudo apt-get install -y musl-tools
+          rustup toolchain install 1.100.1 --profile minimal --target aarch64-unknown-linux-musl
+      - name: Build Server ARM64 static binaries and classic image
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.100.1 test --locked --all-targets --all-features
+          CC_aarch64_unknown_linux_musl=musl-gcc CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc cargo +1.100.1 build --locked --release --bins --all-features --target aarch64-unknown-linux-musl
+          for bin in hbbs hbbr; do
+            p="target/aarch64-unknown-linux-musl/release/$bin"
+            file "$p" | grep -q 'ARM aarch64'
+            if readelf -l "$p" | grep -q INTERP; then echo "Unexpected dynamic interpreter: $bin"; exit 1; fi
+            install -m755 "$p" "docker-classic/$bin"
+          done
+          docker build --label org.opencontainers.image.revision=05066ba6c36051bb5e6728d2352c7541c7b15255 -t rustdesk-server:1.1.16-review-arm64 docker-classic
+      - name: Build pinned management UI
+        working-directory: paired-web
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --version
+          npm ci
+          npm run build
+          mkdir -p ../paired-api/resources/admin
+          cp -a dist/. ../paired-api/resources/admin/
+          test -s ../paired-api/resources/admin/index.html
+      - name: Build API ARM64 image
+        working-directory: paired-api
+        shell: bash
+        env:
+          GOTOOLCHAIN: go1.23.10
+        run: |
+          set -euo pipefail
+          go version
+          test "$(go env GOSUMDB)" != off
+          go mod download all
+          go mod verify
+          git diff --exit-code -- go.mod
+          go test -mod=readonly -count=1 -run '^(TestMemory|TestFile|TestSimpleCache|TestLocal|TestSyncMap|TestGenerateToken|TestParseToken|TestVerifyPassword)' ./lib/cache ./lib/lock ./lib/jwt ./utils
+          release=arm64/release
+          mkdir -p "$release/data" "$release/runtime"
+          cp -a resources docs conf "$release/"
+          printf '2.7' > "$release/resources/version"
+          CGO_ENABLED=1 CC=musl-gcc CGO_LDFLAGS="-static" go build -mod=readonly -ldflags="-s -w -linkmode external -extldflags -static" -o "$release/apimain" ./cmd/apimain.go
+          file "$release/apimain" | grep -q 'ARM aarch64'
+          if readelf -l "$release/apimain" | grep -q INTERP; then echo "Unexpected dynamic interpreter: API"; exit 1; fi
+          docker build --build-arg BUILDARCH=arm64 --label org.opencontainers.image.revision=01b548822e4ce768db826140f31ee300c7e0333b -t rustdesk-api:2.7-review-arm64 .
+      - name: Validate isolated Server and API startup
+        shell: bash
+        run: |
+          set -euo pipefail
+          trap 'docker rm -f rd-review-hbbs rd-review-hbbr rd-review-api >/dev/null 2>&1 || true; docker volume rm rd-review-data >/dev/null 2>&1 || true; docker network rm rd-review-net >/dev/null 2>&1 || true' EXIT
+          test "$(docker image inspect -f '{{.Architecture}}' rustdesk-server:1.1.16-review-arm64)" = arm64
+          test "$(docker image inspect -f '{{.Architecture}}' rustdesk-api:2.7-review-arm64)" = arm64
+          docker network create --internal rd-review-net >/dev/null
+          docker volume create rd-review-data >/dev/null
+          docker run -d --name rd-review-hbbr --network rd-review-net --network-alias hbbr rustdesk-server:1.1.16-review-arm64 /usr/bin/hbbr >/dev/null
+          docker run -d --name rd-review-hbbs --network rd-review-net --network-alias hbbs rustdesk-server:1.1.16-review-arm64 /usr/bin/hbbs -r hbbr:21117 >/dev/null
+          for i in $(seq 1 30); do
+            if docker cp rd-review-hbbs:/root/id_ed25519.pub "$RUNNER_TEMP/rd-review.pub" >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          test -s "$RUNNER_TEMP/rd-review.pub"
+          export RD_TEST_PUBKEY="$(cat "$RUNNER_TEMP/rd-review.pub")"
+          export RD_TEST_PASSWORD="$(openssl rand -hex 18)"
+          echo "::add-mask::$RD_TEST_PASSWORD"
+          api_env=(-e RUSTDESK_API_RUSTDESK_ID_SERVER=hbbs:21116 -e RUSTDESK_API_RUSTDESK_RELAY_SERVER=hbbr:21117 -e RUSTDESK_API_RUSTDESK_API_SERVER=http://api:21114 -e "RUSTDESK_API_RUSTDESK_KEY=$RD_TEST_PUBKEY")
+          docker run --rm --network rd-review-net -v rd-review-data:/app/data "${api_env[@]}" rustdesk-api:2.7-review-arm64 ./apimain reset-admin-pwd "$RD_TEST_PASSWORD" >"$RUNNER_TEMP/rd-init.log" 2>&1
+          grep -q 'reset password success' "$RUNNER_TEMP/rd-init.log"
+          docker run -d --name rd-review-api --network rd-review-net --network-alias api -v rd-review-data:/app/data "${api_env[@]}" rustdesk-api:2.7-review-arm64 >/dev/null
+          python3 - <<'PY'
+          import json, os, socket, subprocess, time, urllib.request
+          def ip(name):
+              return subprocess.check_output(["docker","inspect","-f","{{(index .NetworkSettings.Networks \"rd-review-net\").IPAddress}}",name],text=True).strip()
+          def wait_port(name,port):
+              for _ in range(40):
+                  try:
+                      with socket.create_connection((ip(name),port),timeout=2):
+                          return
+                  except OSError:
+                      time.sleep(1)
+              raise RuntimeError(f"{name} did not accept TCP {port}")
+          wait_port("rd-review-hbbs",21116)
+          wait_port("rd-review-hbbr",21117)
+          wait_port("rd-review-api",21114)
+          base="http://"+ip("rd-review-api")+":21114"
+          def get(path,token=None,body=None):
+              headers={"Content-Type":"application/json"}
+              if token: headers["api-token"]=token
+              req=urllib.request.Request(base+path,headers=headers,data=json.dumps(body).encode() if body is not None else None)
+              with urllib.request.urlopen(req,timeout=10) as r:
+                  return json.load(r)
+          assert "2.7" in str(get("/api/version")["data"])
+          with urllib.request.urlopen(base+"/_admin/index.html",timeout=10) as r:
+              assert r.status==200 and len(r.read())>100
+          login=get("/api/admin/login",body={"username":"admin","password":os.environ["RD_TEST_PASSWORD"],"platform":"isolated-ci"})
+          assert login["code"]==0 and login["data"]["token"], "Synthetic login failed"
+          print("Synthetic login: PASS")
+          token=login["data"]["token"]
+          cfg=get("/api/admin/config/server",token=token)
+          assert cfg["code"]==0
+          data=cfg["data"]
+          assert data["id_server"]=="hbbs:21116" and data["relay_server"]=="hbbr:21117"
+          assert data["key"].strip()==os.environ["RD_TEST_PUBKEY"].strip()
+          print("ARM64 images, isolated listener startup, management UI, authenticated paired configuration: PASS")
+          PY
+      - name: Save tested images and checksums (no registry publish)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p candidate-artifacts
+          docker save rustdesk-server:1.1.16-review-arm64 | gzip -n > candidate-artifacts/rustdesk-server-arm64.tar.gz
+          docker save rustdesk-api:2.7-review-arm64 | gzip -n > candidate-artifacts/rustdesk-api-arm64.tar.gz
+          (cd candidate-artifacts && sha256sum *.tar.gz > SHA256SUMS)
+          docker image inspect --format '{{.Id}} {{.Architecture}} {{.Size}} {{.RepoTags}}' rustdesk-server:1.1.16-review-arm64 rustdesk-api:2.7-review-arm64 > candidate-artifacts/images.txt
+          printf '%s\n' 'Server 05066ba6c36051bb5e6728d2352c7541c7b15255' 'API 01b548822e4ce768db826140f31ee300c7e0333b' 'Web 3998c2a9213fcd047252776d0f0db33e6717026c' > candidate-artifacts/sources.txt
+      - name: Upload tested candidate images
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: rustdesk-paired-arm64-candidate
+          path: candidate-artifacts/
+          if-no-files-found: error
+          retention-days: 7
