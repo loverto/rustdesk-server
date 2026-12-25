@@ -24,3 +24,8 @@ jobs:
         run: |
           rustc +1.100.1 --edition=2021 --test tests/p2p_policy_contract.rs -o /tmp/p2p_policy_contract
           /tmp/p2p_policy_contract
+
+      - name: Run bounded admission state tests
+        run: |
+          rustc +1.100.1 --edition=2021 --test src/p2p_admission.rs -o /tmp/p2p_admission
+          /tmp/p2p_admission
