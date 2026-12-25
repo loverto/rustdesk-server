@@ -40,8 +40,8 @@ fn check_private_socket(path: &Path) -> Result<(), IdentityError> {
     if resolved!=dir { return Err(IdentityError::PrivateSocketRequired); }
     let dm=fs::symlink_metadata(dir).map_err(|_|IdentityError::PrivateSocketRequired)?;
     let sm=fs::symlink_metadata(path).map_err(|_|IdentityError::PrivateSocketRequired)?;
-    if !dm.is_dir() || dm.mode()&0o077!=0 || !sm.file_type().is_socket()
-        || sm.mode()&0o077!=0
+    if !dm.is_dir() || dm.permissions().mode()&0o077!=0 || !sm.file_type().is_socket()
+        || sm.permissions().mode()&0o077!=0
     {
         return Err(IdentityError::PrivateSocketRequired);
     }
