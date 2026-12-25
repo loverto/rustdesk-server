@@ -1,0 +1,26 @@
+name: P2P offline contract
+'on':
+  push:
+    branches: [p2p-compatibility-review-20261226]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  policy:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - name: Checkout candidate
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust
+        run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Run network-free acceptance contract
+        run: |
+          rustc +1.100.1 --edition=2021 --test tests/p2p_policy_contract.rs -o /tmp/p2p_policy_contract
+          /tmp/p2p_policy_contract
