@@ -5,6 +5,9 @@ name: P2P offline contract
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: p2p-review-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   policy:
     strategy:
