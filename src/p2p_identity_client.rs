@@ -1,12 +1,13 @@
 //! Private, local-only client for the separately reviewed management identity
-//! resolver. It is not connected to the public rendezvous handler yet.
+//! resolver. Called only for encrypted, opt-in direct negotiation.
 //! A successful response proves only the existing login/device binding;
 //! recipient authorization and verified endpoint/session evidence are separate.
 
 #![cfg(unix)]
 
+#[cfg(test)]
+use hbb_common::tokio;
 use hbb_common::tokio::{
-    self,
     io::{AsyncReadExt, AsyncWriteExt},
     net::UnixStream,
     time::{timeout, Duration},
@@ -17,6 +18,7 @@ use std::{fs, os::unix::fs::{FileTypeExt, PermissionsExt}, path::Path};
 const MAX_REPLY: usize = 8192;
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct P2pDeviceIdentity {
     pub(crate) user_id: u64,
     pub(crate) device_id: String,
@@ -90,6 +92,11 @@ pub(crate) async fn resolve_local_identity(path:&Path,token:&str)->Result<P2pDev
     if !safe_token(token){return Err(IdentityError::InvalidToken);}
     let result=timeout(Duration::from_secs(3),async{
         let mut stream=UnixStream::connect(path).await.map_err(|_|IdentityError::Unavailable)?;
+        #[cfg(any(target_os="linux", target_os="macos"))]
+        if stream.peer_cred().map_err(|_|IdentityError::PrivateSocketRequired)?.uid()
+            != unsafe { hbb_common::libc::geteuid() } {
+            return Err(IdentityError::PrivateSocketRequired);
+        }
         let req=format!("POST /identity HTTP/1.1\r\nHost: local-private\r\nAuthorization: Bearer {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",token);
         stream.write_all(req.as_bytes()).await.map_err(|_|IdentityError::Unavailable)?;
         let mut raw=Vec::new();

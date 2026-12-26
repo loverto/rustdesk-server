@@ -1,7 +1,8 @@
 # P2P compatibility review
 
-Status: development-only acceptance contract. No operational P2P forwarding,
-image publication, or deployment has been added.
+Status: opt-in implementation in `src/p2p`, not enabled by default. See
+[private signaling](private-signaling.md) for the runtime contract, witness
+requirements and limitations. A passing desktop fixture is not a field test.
 
 ## Baseline
 

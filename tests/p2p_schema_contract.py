@@ -71,6 +71,22 @@ def compare(server, client):
     assert "IceCandidate" in client
     assert not any(field.startswith("webrtc_sdp") for name in relevant for field in server[name])
     assert "IceCandidate" not in server
+    # The hbbs adapter reads only these additive fields via protobuf's
+    # UnknownFields. The base submodule is intentionally not forked.
+    extra = {
+        "PunchHoleRequest": ("webrtc_sdp_offer",12),
+        "PunchHole": ("webrtc_sdp_offer",10),
+        "PunchHoleSent": ("webrtc_sdp_answer",8),
+        "PunchHoleResponse": ("webrtc_sdp_answer",12),
+        "RelayResponse": ("webrtc_sdp_answer",12),
+    }
+    for name, (key, tag) in extra.items():
+        assert client[name][key] == ("singular", "string", tag)
+    assert client["RendezvousMessage"]["ice_candidate"] == ("singular","IceCandidate",29)
+    assert client["IceCandidate"] == {
+        "id": ("singular", "string", 1), "socket_addr": ("singular", "bytes", 2),
+        "session_key": ("singular", "string", 3), "candidate": ("singular", "string", 4),
+    }
     print(f"Checked {checked} existing field declarations, "
           f"{len(ipv6_fields)} unchanged IPv6 declarations, "
           f"{len(sdp)} newer SDP declarations and ICE message.")

@@ -1,0 +1,119 @@
+# Private direct signaling: RustDesk 1.5.4 / 1.5.5
+
+This is an opt-in server adapter, not a client fork. There are no new public
+listeners. Leave `P2P_TRUST_DIR` unset for legacy TCP/relay operation. The
+standalone UDP review option remains loopback-only. Do **not** run lab account
+fixtures, test observers or their disposable databases as production services.
+
+## Trust boundary
+
+The installed server key, the original registration checks, client pairing and
+the target's own password/interactive authorization remain mandatory where
+configured. The extra grant authorizes signaling only; it does not grant control.
+The server never signs a replacement client fingerprint. The stock viewer
+checks the signed device identity and, for WebRTC, its DTLS binding. A concurrent
+hbbr pairing is not evidence that the winning data stream is relayed.
+
+* `P2P_TRUST_DIR` is an absolute, canonical service-UID directory, mode 0700
+  on a trusted local filesystem. Mount read-only in hbbs. `grant.json` and
+  `sockets.json` are private, bounded, regular single-link files. Updates
+  replace the old file atomically. The directory and its parents must be
+  protected against replacement. Do not export this directory or log its data.
+* A separate management service runs `NewLocalP2PIdentityServer` on
+  `identity.sock` (0600, same UID). This is **not** a public API route.
+  The original login token is passed only over this socket after an encrypted
+  request. The resolver checks the current user, unique device binding and
+  expiry. Pre-existing legacy opaque tokens cannot enable the new transports.
+  Missing identity, missing approval or an unverified endpoint leaves only
+  legacy options available, subject to the existing login policy.
+* The target needs the stock encrypted **TCP** registration (native desktop
+  `Disable UDP` enabled; not WebSocket) so that SDP and candidates are not sent
+  over UDP. The stock outgoing transport switches are separate. Self-hosted
+  clients commonly default to TCP only. A WebRTC offer does not imply TCP
+  punching on that same connection. Keep the relay configured and reachable.
+* A single approved pair is active per directory. No port or IP is accepted
+  just because a user is logged in, the same IP was seen or an endpoint was
+  declared in a message. The extra socket evidence must be from the actual
+  enrolled process and delivered by a separately authenticated operator path.
+
+## One short approval window
+
+`tools/p2p/approve.py` runs on the Unix service host. First obtain the
+recipient's explicit approval and independently check the enrolled device
+identities. Prepare a service-owned mode 0600 profile **outside** the trust
+directory with these fields and no secrets or network proposals:
+
+| Field | Trusted source |
+|---|---|
+| `user_id`, `viewer_id`, `viewer_uuid` | active API account number, device ID string, exact API device UUID |
+| `target_id` | approved RustDesk device ID string |
+| `target_uuid_sha256`, `target_pk_sha256` | lowercase SHA-256 of the independently enrolled **raw** UUID and public key bytes from hbbs, not of their printable representation |
+| `viewer_ip`, `target_ip` | approved distinct numeric addresses visible at hbbs, not host names |
+
+Supply the target stream on stdin through a private pipe and optionally the
+viewer stream on a **different** inherited pipe descriptor (`--viewer-fd`).
+Start the receiver with the pair and modes expressly approved, e.g.:
+
+```text
+python3 -B tools/p2p/approve.py --dir /run/rd-proof --profile /private/pair.json \
+    --recipient-approved --seconds 90 --approve webrtc
+```
+
+The first stdout line is the new approval ID. Use a pre-established,
+authenticated, confidential administrative channel bound to the enrolled
+recipient to give it this ID and carry its witness stdout to the receiver.
+The ID is a freshness tag, **not** an authentication credential. This tool
+does not establish that channel, execute remote commands or install an agent.
+The operator and endpoints, including the enrolled process installation and
+its dependencies, must be trusted. This is not hardware attestation.
+
+Run the witness in the appropriate desktop service account with Python 3.9+
+and `psutil` 6+; pin the trusted stock executable and the actual process
+owning the registration. Do not copy a hash from an untrusted session:
+
+```text
+python3 -B tools/p2p/witness.py --role target --pid PID --exe ABSOLUTE_RUSTDESK_PATH \
+    --sha256 ENROLLED_EXECUTABLE_SHA256 --grant APPROVAL_ID --local LOCAL_IP --hbbs SERVER_IP
+```
+
+If privileges are unavailable or the process, address or PID changes, stop.
+Neither script opens a network service. The Unix receiver rejects stale,
+future, wrong-role and repeated observations. Closing a pipe revokes the
+published approval. Files remaining after abnormal termination must be
+reviewed by the operator; a new invocation does not overwrite them. The
+maximum grant is 300 s, samples must be at most 600 ms old, clocks must be
+synchronized, and the answer connection witness must arrive within 240 ms.
+These are setup limits, not a way to disconnect an established session.
+
+## Routing and limits
+
+* For `webrtc`, a target-only observation can suffice: no viewer candidate
+  is forwarded without a viewer witness. ICE can sometimes form a pair from
+  the viewer's own checks to the verified target. This requires actual
+  reachability; a host firewall, NAT, address change or relay race can still
+  result in a relay. Do not infer success from SDP or an ICE log.
+* `--approve ipv6` and `--approve udp` require both witnesses. For UDP the
+  requester must also have sent the stock empty mapping probe within 3 s;
+  only its actual endpoint receives the observed port. UDP `PunchHoleRequest`
+  is unsupported. A verified responder datagram returns through the requester's
+  TCP channel. IPv6 uses the exact observed and independently confirmed socket.
+  These paths cannot infer an iOS binding or a translated external port from
+  a desktop socket. Never substitute a proposed address for proof.
+* A mixed request prefers WebRTC, then independent IPv6, then UDP. SDP
+  must not accompany a UDP punch: the native responder would send its answer
+  over UDP. The client's separate TCP attempt and hbbr fallback remain usable.
+  The broker accepts single data-channel trickle descriptions only, and up to
+  16 distinct witnessed ICE candidates per attempt. No TURN server, arbitrary
+  proxy or destination rewriting service is added.
+* For stock opt-in requests, relay policy uses `force_relay` without changing
+  the NAT classification. A symmetric report still permits WebRTC or separate
+  IPv6 if available. Missing second-leg proof triggers an extension-free
+  relay instruction after 1.75 s; ordinary connection failure after an answer
+  uses the stock retry/relay mechanism. Attempts and late-answer guards last
+  15 s, capped at 128. With `P2P_ROUTE_REVIEW=Y`, `p2p_verified_v1` events are
+  fixed names, bounded and time-limited, not identity-bearing session records.
+
+Run `python3 -B tools/p2p/test_approval.py -v` to test the local pipe, policy
+and filtering without reading any real desktop or connecting to any host.
+Live macOS, Windows and iPhone interoperability still requires separate field
+acceptance with the original applications.

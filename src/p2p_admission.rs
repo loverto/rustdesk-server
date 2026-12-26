@@ -1,5 +1,4 @@
-//! In-process admission state for a future independently implemented direct
-//! transport. Not connected to the network handler in this review branch.
+//! One-shot admission for the optional, independently witnessed rendezvous path.
 //!
 //! Callers must obtain verified identity and endpoint evidence through a trusted
 //! adapter; accepting flags directly from a wire message is not authentication.
