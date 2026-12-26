@@ -1,0 +1,79 @@
+name: P2P offline contract
+'on':
+  push:
+    branches: [p2p-compatibility-review-20261226]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: p2p-review-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  policy:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - name: Checkout candidate
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust
+        run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Run network-free acceptance contract
+        run: |
+          rustc +1.100.1 --edition=2021 --test tests/p2p_policy_contract.rs -o /tmp/p2p_policy_contract
+          /tmp/p2p_policy_contract
+
+      - name: Run bounded admission state tests
+        run: |
+          rustc +1.100.1 --edition=2021 --test src/p2p_admission.rs -o /tmp/p2p_admission
+          /tmp/p2p_admission
+
+  schema:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout candidate
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Checkout existing open-source server schema
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: rustdesk/hbb_common
+          ref: d6b14975ffd35ed63528617a53795c479a6eaf13
+          path: _schema_server
+          persist-credentials: false
+      - name: Checkout stock open-source client schema
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: rustdesk/hbb_common
+          ref: 4aa4ed26519b15ede45ca3fa5b955c687b4cd3ae
+          path: _schema_client
+          persist-credentials: false
+      - name: Check existing-client protocol contract
+        run: python3 tests/p2p_schema_contract.py _schema_server/protos/rendezvous.proto _schema_client/protos/rendezvous.proto
+
+  server-regression:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    steps:
+      - name: Checkout exact server candidate
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Install pinned Rust
+        run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Compile and test existing server integration
+        run: cargo +1.100.1 test --locked --all-targets --all-features
+      - name: Compile both server release binaries without publication
+        run: cargo +1.100.1 build --locked --release --bins --all-features
