@@ -439,6 +439,16 @@ impl RendezvousServer {
                         }
                     }
                 }
+                Some(rendezvous_message::Union::TestNatRequest(_)) => {
+                    // Stock clients probe the mapping of their actual UDP socket before
+                    // the authenticated TCP punch request. Keep this initial implementation
+                    // restricted to loopback review; it is not proof of peer authorization.
+                    // Never use a client-supplied destination.
+                    let enabled = get_arg("udp-nat-probe-review").eq_ignore_ascii_case("Y");
+                    if let Err(err) = reply_udp_nat_probe(socket, addr, enabled).await {
+                        log::trace!("Local UDP NAT probe reply failed: {}", err);
+                    }
+                }
                 Some(rendezvous_message::Union::PunchHoleRequest(ph)) => {
                     // UDP PunchHoleRequest is intentionally unsupported.
                     // The supported client path sends PunchHoleRequest over TCP/WS.
@@ -1654,5 +1664,79 @@ fn get_symetric_key_from_msg(
             key_array
         }
         Err(e) => panic!("Error while opening the seal key{:?}", e),
+    }
+}
+
+
+// Initial runtime support for the stock client's UDP NAT probe. Only the
+// observed sender receives a bounded response; no configuration, peer data,
+// forwarding, or new listener is involved. External enablement is intentionally
+// excluded until authenticated session/endpoint binding is implemented.
+async fn reply_udp_nat_probe(
+    socket: &mut FramedSocket,
+    observed_sender: SocketAddr,
+    enabled: bool,
+) -> ResultType<()> {
+    let observed_sender = try_into_v4(observed_sender);
+    if !enabled || !observed_sender.ip().is_loopback() || observed_sender.port() < 1024 {
+        return Ok(());
+    }
+    let mut response = RendezvousMessage::new();
+    response.set_test_nat_response(TestNatResponse {
+        port: observed_sender.port() as _,
+        ..Default::default()
+    });
+    // A port-only reply has a fixed upper bound; do not reflect request bytes.
+    if response.compute_size() <= 8 {
+        socket.send(&response, observed_sender).await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod udp_nat_probe_runtime_tests {
+    use super::*;
+    use hbb_common::tokio::net::UdpSocket;
+
+    async fn real_loopback_probe(bind: &str) {
+        let mut srv = FramedSocket::new(bind).await.unwrap();
+        let client = UdpSocket::bind(bind).await.unwrap();
+        let mut request = RendezvousMessage::new();
+        request.set_test_nat_request(TestNatRequest::default());
+        let bytes = request.write_to_bytes().unwrap();
+        client.send_to(&bytes, srv.local_addr().unwrap()).await.unwrap();
+        let (received, source) = srv.next_timeout(1000).await.unwrap().unwrap();
+        let parsed = RendezvousMessage::parse_from_bytes(&received).unwrap();
+        assert!(matches!(parsed.union, Some(rendezvous_message::Union::TestNatRequest(_))));
+        reply_udp_nat_probe(&mut srv, source.into(), true).await.unwrap();
+        let mut buf = [0; 128];
+        let (size, from) = tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut buf))
+            .await.unwrap().unwrap();
+        assert_eq!(from, srv.local_addr().unwrap());
+        assert!(size <= 8);
+        let p = RendezvousMessage::parse_from_bytes(&buf[..size]).unwrap();
+        match p.union {
+            Some(rendezvous_message::Union::TestNatResponse(r)) => {
+                assert_eq!(r.port, client.local_addr().unwrap().port() as i32);
+                assert!(r.cu.is_none());
+            }
+            _ => panic!("unexpected reply"),
+        }
+        // Disabled remains silent even on loopback; all public addresses are
+        // dropped without ever attempting network transmission.
+        reply_udp_nat_probe(&mut srv, client.local_addr().unwrap(), false).await.unwrap();
+        reply_udp_nat_probe(&mut srv, "192.0.2.1:42000".parse().unwrap(), true).await.unwrap();
+        reply_udp_nat_probe(&mut srv, "[2001:db8::1]:42000".parse().unwrap(), true).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(30), client.recv_from(&mut buf)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn ipv4_stock_udp_probe_round_trip() {
+        real_loopback_probe("127.0.0.1:0").await;
+    }
+
+    #[tokio::test]
+    async fn ipv6_stock_udp_probe_round_trip() {
+        real_loopback_probe("[::1]:0").await;
     }
 }
