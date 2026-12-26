@@ -227,8 +227,34 @@ fn v6(raw: &[u8], observed: SocketAddr, owned: &[SocketAddr]) -> Option<Bytes> {
     })
 }
 
-pub(super) fn stock(version: &str) -> bool {
+fn stock(version: &str) -> bool {
     matches!(version, "1.5.4" | "1.5.5")
+}
+
+// The 1.5.1 and 1.5.3 viewer paths use the same rendezvous schema, WebRTC
+// implementation, offer construction, key exchange and DTLS binding as 1.5.4.
+// This is NOT a responder, KCP, arbitrary 1.5.x or build-suffix allowlist.
+fn rtc_viewer(version: &str) -> bool {
+    matches!(version, "1.5.1" | "1.5.3")
+}
+
+pub(super) fn supports_relay_flag(version: &str) -> bool {
+    stock(version) || rtc_viewer(version)
+}
+
+// Fixed labels only. Never log a substring, hash or length of a wire value.
+fn release_class(version: &str) -> &'static str {
+    match version {
+        "1.5.5" => "v155",
+        "1.5.4" => "v154",
+        "1.5.3" => "v153",
+        "1.5.1" => "v151",
+        "" => "absent",
+        "1.5.4+72" => "package154",
+        _ if version.starts_with("1.5.4") => "other154",
+        _ if version.starts_with("1.5.") => "other15",
+        _ => "other",
+    }
 }
 
 // A field being present says nothing about its validity. This is strictly
@@ -240,6 +266,8 @@ struct RequestGate {
     keyed: bool,
     policy: bool,
     supported: bool,
+    rtc_only: bool,
+    release: &'static str,
     desktop: bool,
     login: bool,
     rtc: bool,
@@ -249,17 +277,27 @@ struct RequestGate {
 
 impl RequestGate {
     fn new(ph: &PunchHoleRequest, encrypted: bool, keyed: bool, relay: bool) -> Self {
+        let rtc = ph
+            .unknown_fields()
+            .iter()
+            .any(|(n, _)| n == wire::REQUEST_OFFER);
+        let rtc_only = rtc_viewer(&ph.version);
+        let compatible_offer = rtc_only
+            && rtc
+            && ph.udp_port == 0
+            && ph.upnp_port == 0
+            && ph.socket_addr_v6.is_empty()
+            && ph.unknown_fields().iter().count() == 1;
         Self {
             encrypted,
             keyed,
             policy: !relay && !ph.force_relay,
-            supported: stock(&ph.version),
+            supported: stock(&ph.version) || compatible_offer,
+            rtc_only,
+            release: release_class(&ph.version),
             desktop: ph.conn_type.enum_value().ok() == Some(ConnType::DEFAULT_CONN),
             login: !ph.token.is_empty(),
-            rtc: ph
-                .unknown_fields()
-                .iter()
-                .any(|(n, _)| n == wire::REQUEST_OFFER),
+            rtc,
             udp: ph.udp_port > 0,
             v6: !ph.socket_addr_v6.is_empty(),
         }
@@ -269,12 +307,16 @@ impl RequestGate {
         self.encrypted && self.keyed && self.policy && self.supported && self.desktop && self.login
     }
 
+    fn permits(&self, transport: Transport) -> bool {
+        self.eligible() && (!self.rtc_only || transport == Transport::WebRtc)
+    }
+
     fn record(&self) {
         if review(&ROUTE_BUDGET) {
             log::info!(
-                "p2p_gate_v1 encrypted={} keyed={} policy={} supported={} desktop={} login={} rtc={} udp={} v6={}",
+                "p2p_gate_v2 encrypted={} keyed={} policy={} supported={} desktop={} login={} rtc={} udp={} v6={} release={}",
                 self.encrypted, self.keyed, self.policy, self.supported, self.desktop,
-                self.login, self.rtc, self.udp, self.v6
+                self.login, self.rtc, self.udp, self.v6, self.release
             );
         }
     }
@@ -413,6 +455,10 @@ impl RendezvousServer {
             event("pair_mismatch");
             return None;
         }
+        if gate.rtc_only && (!g.webrtc || g.udp || g.ipv6) {
+            event("rtc_only_grant_required");
+            return None;
+        }
         let target = self
             .direct
             .lock()
@@ -489,7 +535,7 @@ impl RendezvousServer {
                 Transport::Ipv6 => v6(&punch.socket_addr_v6, addr, &evidence.viewer_udp).is_some(),
                 Transport::Udp => mapping.is_some_and(|a| evidence.viewer_udp.contains(&a)),
             },
-            mutually_supported: stock(&ph.version),
+            mutually_supported: gate.permits(transport),
             encrypted_session_required: self.inner.sk.is_some(),
             forced_relay: ph.force_relay || ALWAYS_USE_RELAY.load(Ordering::SeqCst),
         };
@@ -949,6 +995,70 @@ mod tests {
         ph.version = "1.5.4".into();
         ph.conn_type = hbb_common::protobuf::EnumOrUnknown::from_i32(999);
         assert!(!RequestGate::new(&ph, true, true, false).eligible());
+    }
+
+    #[test]
+    fn reviewed_viewers_only_reach_webrtc_validation() {
+        for version in ["1.5.1", "1.5.3"] {
+            let mut ph = PunchHoleRequest::new();
+            ph.token = "synthetic".into();
+            ph.version = version.into();
+            assert!(!stock(version)); // no changes for responders or UDP replies
+            assert!(supports_relay_flag(version));
+            let gate = |p: &PunchHoleRequest| RequestGate::new(p, true, true, false);
+            assert!(!gate(&ph).eligible());
+            wire::put(&mut ph, wire::REQUEST_OFFER, b"not an SDP");
+            assert!(gate(&ph).permits(Transport::WebRtc));
+            assert!(wire::description(&ph, wire::REQUEST_OFFER, true).is_none());
+            for t in [Transport::Ipv6, Transport::Udp] {
+                assert!(!gate(&ph).permits(t));
+            }
+            assert!(!RequestGate::new(&ph, false, true, false).eligible());
+            assert!(!RequestGate::new(&ph, true, false, false).eligible());
+            assert!(!RequestGate::new(&ph, true, true, true).eligible());
+            ph.force_relay = true;
+            assert!(!gate(&ph).eligible());
+            ph.force_relay = false;
+            ph.udp_port = -1;
+            assert!(!gate(&ph).eligible());
+            ph.udp_port = 0;
+            ph.upnp_port = 40001;
+            assert!(!gate(&ph).eligible());
+            ph.upnp_port = 0;
+            ph.socket_addr_v6 = vec![1].into();
+            assert!(!gate(&ph).eligible());
+            ph.socket_addr_v6 = Bytes::new();
+            let mut repeated = ph.clone();
+            wire::put(&mut repeated, wire::REQUEST_OFFER, b"second");
+            assert!(!gate(&repeated).eligible());
+            wire::put(&mut ph, 11, b"unrelated");
+            assert!(!gate(&ph).eligible());
+        }
+    }
+
+    #[test]
+    fn release_diagnostic_is_closed_and_does_not_normalize_input() {
+        let mut ph = PunchHoleRequest::new();
+        ph.token = "synthetic".into();
+        wire::put(&mut ph, wire::REQUEST_OFFER, b"offer field");
+        for (v, class) in [
+            ("", "absent"),
+            ("1.5.4+72", "package154"),
+            ("1.5.4\n", "other154"),
+            ("1.5.4-custom", "other154"),
+            ("1.5.2", "other15"),
+            ("1.5.6", "other15"),
+            ("1.5.3 ", "other15"),
+            ("v1.5.4", "other"),
+            ("unknown\np2p_gate_v2", "other"),
+        ] {
+            ph.version = v.into();
+            let gate = RequestGate::new(&ph, true, true, false);
+            assert_eq!(gate.release, class);
+            assert!(!supports_relay_flag(v));
+            assert!(!gate.eligible());
+            assert!(!gate.permits(Transport::WebRtc));
+        }
     }
 
     #[test]

@@ -112,7 +112,7 @@ These are setup limits, not a way to disconnect an established session.
   uses the stock retry/relay mechanism. Attempts and late-answer guards last
   15 s, capped at 128. With `P2P_ROUTE_REVIEW=Y`, `p2p_verified_v1` events are
   fixed names, bounded and time-limited, not identity-bearing session records.
-  In trust mode `p2p_gate_v1` uses the same route budget before an extension
+   In trust mode `p2p_gate_v2` uses the same route budget before an extension
   is admitted. `encrypted` describes the signaling socket, `keyed` requires
   both server key checks, `policy` means direct is permitted, `supported`
   and `desktop` reflect version and connection type. `login`, `rtc`, `udp`
@@ -121,7 +121,22 @@ These are setup limits, not a way to disconnect an established session.
   A separate TCP-only round is normal. `grant_unavailable`, `pair_mismatch`,
   `target_unregistered`, `target_pin_denied`, `viewer_identity_unavailable`
   and `proof_unavailable` distinguish later failures. Neither an ICE field
-  nor a private identity response is evidence of direct data transport.
+   nor a private identity response is evidence of direct data transport.
+   The same line now carries `release`, a fixed category for the **parsed**
+   version, not proof of a specific app, device or OS. `absent` includes the
+   protobuf default. `v151`, `v153`, `v154`, `v155` are exact plain releases;
+   `package154`, `other154`, `other15` and `other` are unsupported categories.
+   An older `p2p_gate_v1` record cannot be mapped back to a version.
+
+Only exact 1.5.4/1.5.5 remain eligible as responders or KCP clients. As
+viewers, 1.5.1 and 1.5.3 additionally match the reviewed 1.5.4 WebRTC path
+(common `fae47e0` vs `4aa4ed2`, identical rendezvous schema and WebRTC
+source). These viewers require a single offer field, no UDP, UPnP, IPv6 or
+other extensions and a WebRTC-only grant. The same encrypted signaling,
+private login, approval, target registration, live witness and SDP/ICE
+checks still apply. A concurrent ordinary TCP leg still follows the
+unextended route. Do not infer the phone's native version from the store
+version or treat a recognized release as authority to connect.
 
 For a controller-only iOS login the optional management adapter may use a
 separately confirmed, time-limited viewer binding instead of a managed target

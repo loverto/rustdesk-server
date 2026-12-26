@@ -1116,7 +1116,7 @@ impl RendezvousServer {
                 // Keep the pre-existing compatibility signal for older peers
                 // and the legacy-only path. In opt-in mode stock clients honor
                 // the dedicated relay flag without changing the measured NAT.
-                if !self.direct.enabled() || !direct::stock(&ph.version) {
+                if !self.direct.enabled() || !direct::supports_relay_flag(&ph.version) {
                     ph.nat_type = NatType::SYMMETRIC.into();
                 }
             }
