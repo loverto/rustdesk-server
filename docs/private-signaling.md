@@ -85,6 +85,43 @@ maximum grant is 300 s, samples must be at most 600 ms old, clocks must be
 synchronized, and the answer connection witness must arrive within 240 ms.
 These are setup limits, not a way to disconnect an established session.
 
+## One mobile WebRTC request without a pre-recorded IP
+
+For a roaming viewer, the receiver has an alternative, **explicit** policy:
+`--approve webrtc --bind-authenticated-tcp6-once`. In this mode only,
+omit `viewer_ip` from the private operator profile. Keep **all** the
+device, account and target fields above. The operator must approve this
+mode; it is not a fallback for a stale or rejected fixed pin. An empty,
+missing or wildcard address in an ordinary grant never opts in.
+
+The helper writes `viewer_ip: {"bind":"authenticated-tcp6-once-v1"}` in
+the private grant; an older hbbs will reject it. Only the live, keyed,
+encrypted native IPv6 TCP request is eligible, never a WebSocket header,
+an HTTP proxy address, an audit entry, a previous `pr` row or an SDP/ICE
+proposal. Source and target must be distinct unicast addresses of the
+same scope (2000::/3 or an internal fd00::/8 pair). A TCP peer establishes
+the return route, not the identity of its owner. Before a channel is
+bound, hbbs independently checks the active private login for the exact
+user, ID and UUID, the separate pair approval, pinned target key/UUID,
+encrypted registration, current target process witness, relay policy and
+the single data-channel offer. Normal target authorization still applies.
+
+One valid offer consumes this permission under the broker lock. The
+session uses the exact source address, port and TCP sender. There is no
+rebinding after disconnect or after another network change. The broker
+retains a bounded spent-ID set for 300 s and rejects channel grants
+issued before it started. An approval is scoped to one hbbs process;
+do not replicate or share this approval directory between instances.
+Only a target witness is allowed. No viewer candidate is delivered; UDP
+and independent IPv6 KCP still require the original, explicit IP pair and
+both witnesses. Target candidate checks, expiry and automatic relay are
+unchanged. Availability of a direct path is not guaranteed.
+
+With bounded diagnostics, `viewer_channel_bound` identifies consumption,
+not media success. `viewer_channel_denied` or `viewer_channel_spent`
+leaves the normal relay path available. `pair_mismatch` still covers
+wrong target ID, wrong target IP, or an explicit viewer-IP mismatch.
+
 ## Routing and limits
 
 * For `webrtc`, a target-only observation can suffice: no viewer candidate

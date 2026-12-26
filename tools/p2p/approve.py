@@ -35,9 +35,15 @@ def private(path, directory=False):
         raise ValueError('Expected private service-owned path')
 
 
-def grant(profile, seconds, modes, timestamp):
-    if (set(profile) != {'viewer_id', 'viewer_uuid', 'user_id', 'viewer_ip', 'target_id',
-                        'target_ip', 'target_uuid_sha256', 'target_pk_sha256'}
+CHANNEL = 'authenticated-tcp6-once-v1'
+
+
+def grant(profile, seconds, modes, timestamp, *, bind_tcp6=False):
+    fields = {'viewer_id', 'viewer_uuid', 'user_id', 'target_id', 'target_ip',
+              'target_uuid_sha256', 'target_pk_sha256'}
+    if not bind_tcp6:
+        fields.add('viewer_ip')
+    if (type(bind_tcp6) is not bool or set(profile) != fields
             or type(profile['user_id']) is not int or not 0 < profile['user_id'] < 2**64
             or not isinstance(profile['viewer_uuid'], str)
             or not 1 <= len(profile['viewer_uuid'].encode()) <= 256
@@ -48,9 +54,17 @@ def grant(profile, seconds, modes, timestamp):
         if not re.fullmatch('[a-f0-9]{64}', g[key]):
             raise ValueError('Expected SHA-256 of enrolled identity bytes')
     for role in ('target', 'viewer'):
-        g[role+'_ip'] = str(address(g[role+'_ip']))
+        if role == 'target' or not bind_tcp6:
+            g[role+'_ip'] = str(address(g[role+'_ip']))
         if not re.fullmatch('[A-Za-z0-9_-]{6,64}', g[role+'_id']):
             raise ValueError('Invalid device ID')
+    if bind_tcp6:
+        target = address(g['target_ip'])
+        if (modes != ['webrtc'] or target.version != 6 or
+                not (target.packed[0] & 0xe0 == 0x20 or target.packed[0] == 0xfd)):
+            raise ValueError('Channel binding needs a unicast IPv6 target and only WebRTC')
+        # No embedded address, wildcard, caller-provided mode or HTTP header.
+        g['viewer_ip'] = {'bind': CHANNEL}
     if g['target_ip'] == g['viewer_ip'] or g['target_id'] == g['viewer_id']:
         raise ValueError('Expected two distinct endpoints and device IDs')
     g.update(id=secrets.token_hex(16), issued_ms=timestamp, until_ms=timestamp+1000*seconds,
@@ -96,6 +110,10 @@ def combine(g, samples):
 
 
 def serve(root, g, streams):
+    if (isinstance(g['viewer_ip'], dict) and
+            (g['viewer_ip'] != {'bind': CHANNEL} or set(streams) != {'target'}
+             or not g['webrtc'] or g['udp'] or g['ipv6'])):
+        raise ValueError('Only a target witness is permitted in channel-bound mode')
     samples, buffers = {}, {}
     deadline = time.monotonic() + (g['until_ms']-g['issued_ms'])/1000
     with selectors.DefaultSelector() as poll:
@@ -139,11 +157,16 @@ def main():
     cli.add_argument('--seconds', type=int, default=90)
     cli.add_argument('--approve', choices=['udp','ipv6','webrtc'], action='append', required=True)
     cli.add_argument('--viewer-fd', type=int)
+    cli.add_argument('--bind-authenticated-tcp6-once', action='store_true',
+                     help='Explicit WebRTC-only opt-in; omit viewer_ip, keep the exact viewer identity')
     cli.add_argument('--recipient-approved', action='store_true', required=True)
     args = cli.parse_args()
     private(args.dir, True)
     private(args.profile)
-    g = grant(json.loads(args.profile.read_bytes()), args.seconds, args.approve, now())
+    if args.bind_authenticated_tcp6_once and args.viewer_fd is not None:
+        cli.error('A channel-bound viewer cannot supply candidates')
+    g = grant(json.loads(args.profile.read_bytes()), args.seconds, args.approve, now(),
+              bind_tcp6=args.bind_authenticated_tcp6_once)
     streams = {'target': sys.stdin.fileno()}
     if args.viewer_fd is not None:
         streams['viewer'] = args.viewer_fd

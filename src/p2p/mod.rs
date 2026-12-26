@@ -52,6 +52,9 @@ struct State {
     // A closed viewer must not make the same offer or return route reusable
     // during the late-answer window. Keep no SDP, ICE or account material here.
     recent: HashMap<SocketAddr, (Instant, String)>,
+    // Mobile approvals have one use even if the TCP connection goes away.
+    // No address, session credential or SDP is retained in this table.
+    spent: HashMap<String, Instant>,
     admission: AdmissionStore,
     probes: HashMap<SocketAddr, (Instant, String)>,
     budget: (Instant, u32),
@@ -66,6 +69,7 @@ impl State {
                 && !x.session.target.is_closed()
         });
         self.recent.retain(|_, (deadline, _)| *deadline > now);
+        self.spent.retain(|_, deadline| *deadline > now);
         self.probes
             .retain(|_, (t, _)| now.duration_since(*t) < MAPPING);
         if now.duration_since(self.budget.0) >= Duration::from_secs(1) {
@@ -76,6 +80,13 @@ impl State {
         self.recent.len() < LIMIT
             && !self.recent.contains_key(&addr)
             && (fingerprint.is_empty() || !self.recent.values().any(|(_, fp)| fp == fingerprint))
+    }
+    fn spend_channel(&mut self, id: &str, now: Instant) -> bool {
+        if self.spent.len() >= LIMIT || self.spent.contains_key(id) {
+            return false;
+        }
+        self.spent.insert(id.to_owned(), now + Duration::from_secs(300));
+        true
     }
     fn by_route(&self, route: &[u8]) -> Option<(SocketAddr, Session)> {
         self.sessions
@@ -102,6 +113,7 @@ impl Broker {
                 registered: HashMap::new(),
                 sessions: HashMap::new(),
                 recent: HashMap::new(),
+                spent: HashMap::new(),
                 probes: HashMap::new(),
                 admission: AdmissionStore::new(LIMIT, LIFETIME),
                 budget: (Instant::now(), 0),
@@ -158,7 +170,7 @@ impl Broker {
         if self
             .trust
             .grant()
-            .is_some_and(|g| g.udp && g.viewer_ip == addr.ip())
+            .is_some_and(|g| g.udp && g.exact_viewer() == Some(addr.ip()))
             && !ALWAYS_USE_RELAY.load(Ordering::SeqCst)
         {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -197,7 +209,7 @@ impl Broker {
         let Some(g) = self.trust.grant() else {
             return false;
         };
-        if !g.udp || addr.ip() != g.viewer_ip {
+        if !g.udp || g.exact_viewer() != Some(addr.ip()) {
             return false;
         }
         let mut state = self.lock();
@@ -267,6 +279,7 @@ struct RequestGate {
     policy: bool,
     supported: bool,
     rtc_only: bool,
+    single_offer: bool,
     release: &'static str,
     desktop: bool,
     login: bool,
@@ -282,8 +295,7 @@ impl RequestGate {
             .iter()
             .any(|(n, _)| n == wire::REQUEST_OFFER);
         let rtc_only = rtc_viewer(&ph.version);
-        let compatible_offer = rtc_only
-            && rtc
+        let single_offer = rtc
             && ph.udp_port == 0
             && ph.upnp_port == 0
             && ph.socket_addr_v6.is_empty()
@@ -292,8 +304,9 @@ impl RequestGate {
             encrypted,
             keyed,
             policy: !relay && !ph.force_relay,
-            supported: stock(&ph.version) || compatible_offer,
+            supported: stock(&ph.version) || (rtc_only && single_offer),
             rtc_only,
+            single_offer,
             release: release_class(&ph.version),
             desktop: ph.conn_type.enum_value().ok() == Some(ConnType::DEFAULT_CONN),
             login: !ph.token.is_empty(),
@@ -451,8 +464,24 @@ impl RendezvousServer {
             event("grant_unavailable");
             return None;
         };
-        if g.viewer_ip != addr.ip() || g.target_id != ph.id || g.target_ip != registered.ip() {
+        let channel_bound = g.channel_bound();
+        if g.target_id != ph.id
+            || g.target_ip != registered.ip()
+            || g.exact_viewer().is_some_and(|ip| ip != addr.ip())
+        {
             event("pair_mismatch");
+            return None;
+        }
+        // `encrypted` is set only on the keyed native TCP stream (never
+        // WebSocket). The route must be the kernel peer on this same stream,
+        // not a candidate, a header or a previous request for this device.
+        if channel_bound
+            && (!gate.single_offer
+                || !gate.permits(Transport::WebRtc)
+                || !g.channel_peer(addr)
+                || AddrMangle::decode(&base.socket_addr) != addr)
+        {
+            event("viewer_channel_denied");
             return None;
         }
         if gate.rtc_only && (!g.webrtc || g.udp || g.ipv6) {
@@ -539,6 +568,12 @@ impl RendezvousServer {
             encrypted_session_required: self.inner.sk.is_some(),
             forced_relay: ph.force_relay || ALWAYS_USE_RELAY.load(Ordering::SeqCst),
         };
+        // Re-read after the asynchronous login and witness checks. A withdrawn
+        // or replaced approval must not bind even if it was valid on arrival.
+        if channel_bound && self.direct.trust.grant().as_ref() != Some(&g) {
+            event("grant_unavailable");
+            return None;
+        }
         let now = Instant::now();
         let id = AttemptId(*uuid::Uuid::new_v4().as_bytes());
         let mut state = self.direct.lock();
@@ -546,6 +581,13 @@ impl RendezvousServer {
             return None;
         }
         let permit = target.try_reserve().ok()?;
+        // Only an authenticated, authorized and witnessed offer can claim a
+        // channel. The state lock spans consumption and installing the exact
+        // address + sender. Never rebind this grant, even on disconnect.
+        if channel_bound && !state.spend_channel(&g.id, now) {
+            event("viewer_channel_spent");
+            return None;
+        }
         if let Some(a) = mapping {
             let (seen, grant) = state.probes.remove(&a)?;
             if grant != g.id || seen.elapsed() >= MAPPING {
@@ -584,6 +626,9 @@ impl RendezvousServer {
             },
         );
         drop(state);
+        if channel_bound {
+            event("viewer_channel_bound");
+        }
         // If a second leg is missing or could not be witnessed, ask the
         // original registered target for a normal encrypted relay before
         // stock's first (3 s) retry. Never invent a mapping or NAT type.
@@ -859,7 +904,7 @@ impl RendezvousServer {
             return;
         }
         let to = if from_viewer {
-            if !out.same_channel(&s.viewer) || ice.id != g.target_id {
+            if g.channel_bound() || !out.same_channel(&s.viewer) || ice.id != g.target_id {
                 return;
             }
             &s.target
@@ -1106,5 +1151,41 @@ mod tests {
         assert!(state.available(other, "new") && state.available(other, ""));
         state.prune(until);
         assert!(state.available(first, "original"));
+    }
+
+    #[test]
+    fn channel_binding_outlives_the_exchange_and_has_a_hard_capacity() {
+        let broker = Broker::new();
+        let mut state = broker.lock();
+        let now = Instant::now();
+        assert!(state.spend_channel("first", now));
+        state.prune(now + LIFETIME);
+        assert!(!state.spend_channel("first", now + LIFETIME));
+        for n in 1..LIMIT {
+            assert!(state.spend_channel(&n.to_string(), now));
+        }
+        assert!(!state.spend_channel("overflow", now));
+        state.prune(now + Duration::from_secs(300));
+        assert!(state.spent.is_empty());
+    }
+
+    #[test]
+    fn channel_binding_has_only_one_winner() {
+        let broker = Arc::new(Broker::new());
+        let start = Arc::new(std::sync::Barrier::new(8));
+        let jobs: Vec<_> = (0..8)
+            .map(|_| {
+                let b = broker.clone();
+                let s = start.clone();
+                std::thread::spawn(move || {
+                    s.wait();
+                    b.lock().spend_channel("one-window", Instant::now())
+                })
+            })
+            .collect();
+        assert_eq!(
+            jobs.into_iter().map(|j| j.join().unwrap()).filter(|won| *won).count(),
+            1
+        );
     }
 }
