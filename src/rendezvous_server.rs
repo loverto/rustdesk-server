@@ -108,6 +108,49 @@ static MUST_LOGIN: AtomicBool = AtomicBool::new(false);
 // Store punch hole requests
 use once_cell::sync::Lazy;
 use tokio::sync::Mutex as TokioMutex; // differentiate if needed
+
+// Diagnostic only. Never log a message, ID, endpoint, SDP, UUID, token or key.
+// A separate probe budget prevents routine NAT tests using up the route budget.
+static ROUTE_REVIEW: Lazy<Option<Instant>> = Lazy::new(|| {
+    matches!(std::env::var("P2P_ROUTE_REVIEW").as_deref(), Ok("Y")).then(Instant::now)
+});
+static ROUTE_BUDGET: AtomicUsize = AtomicUsize::new(256);
+static PROBE_BUDGET: AtomicUsize = AtomicUsize::new(128);
+
+fn review_slot(elapsed: Option<Duration>, budget: &AtomicUsize) -> bool {
+    matches!(elapsed, Some(age) if age < Duration::from_secs(6 * 3600))
+        && budget
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .is_ok()
+}
+
+fn review(budget: &AtomicUsize) -> bool {
+    review_slot(ROUTE_REVIEW.as_ref().map(Instant::elapsed), budget)
+}
+
+#[cfg(test)]
+#[test]
+fn route_review_off_expired_and_exhausted() {
+    let budget = AtomicUsize::new(1);
+    assert!(!review_slot(None, &budget));
+    assert!(!review_slot(Some(Duration::from_secs(21600)), &budget));
+    assert!(review_slot(Some(Duration::from_secs(21599)), &budget));
+    assert!(!review_slot(Some(Duration::ZERO), &budget));
+    assert_eq!(budget.load(Ordering::Relaxed), 0);
+}
+
+fn route_family(addr: SocketAddr) -> &'static str {
+    if try_into_v4(addr).is_ipv4() { "v4" } else { "v6" }
+}
+
+fn route_nat(nat: Option<NatType>) -> &'static str {
+    match nat {
+        Some(NatType::SYMMETRIC) => "symmetric",
+        Some(NatType::ASYMMETRIC) => "asymmetric",
+        _ => "unknown",
+    }
+}
+
 #[derive(Clone)]
 struct PunchReqEntry { tm: Instant, from_ip: String, to_ip: String, to_id: String }
 static PUNCH_REQS: Lazy<TokioMutex<Vec<PunchReqEntry>>> = Lazy::new(|| TokioMutex::new(Vec::new()));
@@ -202,6 +245,7 @@ impl RendezvousServer {
         let mut listener = create_tcp_listener(port).await?;
         let mut listener2 = create_tcp_listener(nat_port).await?;
         let mut listener3 = create_tcp_listener(ws_port).await?;
+        Lazy::force(&ROUTE_REVIEW);
         let test_addr = std::env::var("TEST_HBBS").unwrap_or_default();
         if std::env::var("ALWAYS_USE_RELAY")
             .unwrap_or_default()
@@ -534,6 +578,9 @@ impl RendezvousServer {
                         self.tcp_punch.lock().await.insert(try_into_v4(addr), sink);
                     }
                     if let Some(peer) = self.pm.get_in_memory(&rf.id).await {
+                        if review(&ROUTE_BUDGET) {
+                            log::info!("p2p_route_v1 phase=relay_request");
+                        }
                         let mut msg_out = RendezvousMessage::new();
                         rf.socket_addr = AddrMangle::encode(addr).into();
                         msg_out.set_request_relay(rf);
@@ -543,6 +590,17 @@ impl RendezvousServer {
                     return true;
                 }
                 Some(rendezvous_message::Union::RelayResponse(mut rr)) => {
+                    if review(&ROUTE_BUDGET) {
+                        log::info!("p2p_route_v1 phase=relay_response");
+                        // Stock 1.5.5 create_relay(initiate) sets both fields only when
+                        // the target initiates. The shape is not proof of identity.
+                        let shape = match (rr.id().is_empty(), rr.uuid.is_empty()) {
+                            (false, false) => "target_offer",
+                            (true, true) => "request_ack",
+                            _ => "other",
+                        };
+                        log::info!("p2p_detail_v1 response={}", shape);
+                    }
                     let addr_b = AddrMangle::decode(&rr.socket_addr);
                     rr.socket_addr = Default::default();
                     let id = rr.id();
@@ -569,6 +627,9 @@ impl RendezvousServer {
                     allow_err!(self.handle_local_addr(la, addr, None).await);
                 }
                 Some(rendezvous_message::Union::TestNatRequest(tar)) => {
+                    if !ws && review(&PROBE_BUDGET) {
+                        log::info!("p2p_detail_v1 nat_test=main family={}", route_family(addr));
+                    }
                     let mut msg_out = RendezvousMessage::new();
                     let mut res = TestNatResponse {
                         port: addr.port() as _,
@@ -824,6 +885,9 @@ impl RendezvousServer {
     ) -> ResultType<()> {
         // punch hole sent from B, tell A that B is ready to be connected
         let addr_a = AddrMangle::decode(&phs.socket_addr);
+        if socket.is_none() && review(&ROUTE_BUDGET) {
+            log::info!("p2p_route_v1 phase=tcp_ready");
+        }
         log::debug!(
             "{} punch hole response to {:?} from {:?}",
             if socket.is_none() { "TCP" } else { "UDP" },
@@ -962,7 +1026,9 @@ impl RendezvousServer {
             let peer_is_lan = self.is_lan(peer_addr);
             let is_lan = self.is_lan(addr);
             let mut relay_server = self.get_relay_server(addr.ip(), peer_addr.ip());
-            if ALWAYS_USE_RELAY.load(Ordering::SeqCst) || (peer_is_lan ^ is_lan) {
+            let server_relay = ALWAYS_USE_RELAY.load(Ordering::SeqCst);
+            let reported_nat = ph.nat_type.enum_value().ok();
+            if server_relay || (peer_is_lan ^ is_lan) {
                 if peer_is_lan {
                     // https://github.com/rustdesk/rustdesk-server/issues/24
                     relay_server = self.inner.local_ip.clone()
@@ -977,6 +1043,20 @@ impl RendezvousServer {
                         _ => false,
                     }
                 });
+            if review(&ROUTE_BUDGET) {
+                log::info!(
+                    "p2p_route_v1 phase=request channel={} source={} target={} instruction={} client_force={} reported_nat={} server_force={} cross_lan={} sent_nat={}",
+                    if ws { "ws" } else { "tcp" },
+                    route_family(addr),
+                    route_family(peer_addr),
+                    if same_intranet { "fetch_local" } else { "punch" },
+                    ph.force_relay,
+                    route_nat(reported_nat),
+                    server_relay,
+                    peer_is_lan ^ is_lan,
+                    if same_intranet { "none" } else { route_nat(ph.nat_type.enum_value().ok()) },
+                );
+            }
             let socket_addr = AddrMangle::encode(addr).into();
             if same_intranet {
                 log::debug!(
@@ -1346,6 +1426,9 @@ impl RendezvousServer {
                 if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(&bytes) {
                     match msg_in.union {
                         Some(rendezvous_message::Union::TestNatRequest(_)) => {
+                            if review(&PROBE_BUDGET) {
+                                log::info!("p2p_detail_v1 nat_test=secondary family={}", route_family(addr));
+                            }
                             let mut msg_out = RendezvousMessage::new();
                             msg_out.set_test_nat_response(TestNatResponse {
                                 port: addr.port() as _,
