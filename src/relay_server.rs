@@ -7,15 +7,14 @@ use hbb_common::{
     log,
     protobuf::Message as _,
     rendezvous_proto::*,
-    sleep,
     tcp::{listen_any, FramedStream},
     timeout,
     tokio::{
         self,
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
-        sync::{Mutex, RwLock},
-        time::{interval, Duration},
+        sync::{Mutex, Notify, RwLock},
+        time::{interval, timeout_at, Duration, Instant},
     },
     ResultType,
 };
@@ -26,12 +25,66 @@ use std::{
     io::Error,
     net::SocketAddr,
     sync::atomic::{AtomicUsize, Ordering},
+    sync::Arc,
 };
 
 type Usage = (usize, usize, usize, usize);
 
+const PAIR_TIMEOUT: Duration = Duration::from_secs(30);
+type WaitingPeers<T> = Mutex<HashMap<String, (T, Arc<WaitTicket>)>>;
+
+struct WaitTicket {
+    deadline: Instant,
+    claimed: Notify,
+}
+
+enum Arrival<T> {
+    Waiting(Arc<WaitTicket>),
+    Paired(T, T), // current stream, previously waiting stream
+}
+
+async fn arrive<T>(peers: &WaitingPeers<T>, id: &str, stream: T, ttl: Duration) -> Arrival<T> {
+    // One critical section: concurrent arrivals must not both decide to wait.
+    let mut waiting = peers.lock().await;
+    let now = Instant::now();
+    match waiting.remove(id) {
+        Some((first, ticket)) if now < ticket.deadline => {
+            drop(waiting);
+            // notify_one retains a permit even if the first task hasn't waited yet.
+            ticket.claimed.notify_one();
+            Arrival::Paired(stream, first)
+        }
+        expired => {
+            let ticket = Arc::new(WaitTicket {
+                deadline: now + ttl,
+                claimed: Notify::new(),
+            });
+            waiting.insert(id.to_owned(), (stream, ticket.clone()));
+            drop(waiting);
+            drop(expired);
+            Arrival::Waiting(ticket)
+        }
+    }
+}
+
+async fn wait_for_pair<T>(peers: &WaitingPeers<T>, id: &str, ticket: Arc<WaitTicket>) {
+    if timeout_at(ticket.deadline, ticket.claimed.notified())
+        .await
+        .is_ok()
+    {
+        return;
+    }
+    // A late timer must never remove a new waiter that has reused the same ID.
+    let mut waiting = peers.lock().await;
+    if matches!(waiting.get(id), Some((_, current)) if Arc::ptr_eq(current, &ticket)) {
+        let expired = waiting.remove(id);
+        drop(waiting);
+        drop(expired);
+    }
+}
+
 lazy_static::lazy_static! {
-    static ref PEERS: Mutex<HashMap<String, Box<dyn StreamTrait>>> = Default::default();
+    static ref PEERS: WaitingPeers<Box<dyn StreamTrait>> = Default::default();
     static ref USAGE: RwLock<HashMap<String, Usage>> = Default::default();
     static ref BLACKLIST: RwLock<HashSet<String>> = Default::default();
     static ref BLOCKLIST: RwLock<HashSet<String>> = Default::default();
@@ -432,29 +485,32 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
                     return;
                 }
                 if !rf.uuid.is_empty() {
-                    let mut peer = PEERS.lock().await.remove(&rf.uuid);
-                    if let Some(peer) = peer.as_mut() {
-                        log::info!("Relayrequest {} from {} got paired", rf.uuid, addr);
-                        let id = format!("{}:{}", addr.ip(), addr.port());
-                        USAGE.write().await.insert(id.clone(), Default::default());
-                        if !stream.is_ws() && !peer.is_ws() {
-                            peer.set_raw();
-                            stream.set_raw();
-                            log::info!("Both are raw");
+                    let incoming: Box<dyn StreamTrait> = Box::new(stream);
+                    let arrival = arrive(&PEERS, &rf.uuid, incoming, PAIR_TIMEOUT).await;
+                    let (mut stream, mut peer) = match arrival {
+                        Arrival::Waiting(ticket) => {
+                            log::info!("New relay request {} from {}", rf.uuid, addr);
+                            wait_for_pair(&PEERS, &rf.uuid, ticket).await;
+                            return;
                         }
-                        if let Err(err) = relay(addr, &mut stream, peer, limiter, id.clone()).await
-                        {
-                            log::info!("Relay of {} closed: {}", addr, err);
-                        } else {
-                            log::info!("Relay of {} closed", addr);
-                        }
-                        USAGE.write().await.remove(&id);
-                    } else {
-                        log::info!("New relay request {} from {}", rf.uuid, addr);
-                        PEERS.lock().await.insert(rf.uuid.clone(), Box::new(stream));
-                        sleep(30.).await;
-                        PEERS.lock().await.remove(&rf.uuid);
+                        Arrival::Paired(stream, peer) => (stream, peer),
+                    };
+                    log::info!("Relayrequest {} from {} got paired", rf.uuid, addr);
+                    let id = format!("{}:{}", addr.ip(), addr.port());
+                    USAGE.write().await.insert(id.clone(), Default::default());
+                    if !stream.is_ws() && !peer.is_ws() {
+                        peer.set_raw();
+                        stream.set_raw();
+                        log::info!("Both are raw");
                     }
+                    if let Err(err) =
+                        relay(addr, &mut *stream, &mut *peer, limiter, id.clone()).await
+                    {
+                        log::info!("Relay of {} closed: {}", addr, err);
+                    } else {
+                        log::info!("Relay of {} closed", addr);
+                    }
+                    USAGE.write().await.remove(&id);
                 }
             }
         }
@@ -463,8 +519,8 @@ async fn make_pair_(stream: impl StreamTrait, addr: SocketAddr, key: &str, limit
 
 async fn relay(
     addr: SocketAddr,
-    stream: &mut impl StreamTrait,
-    peer: &mut Box<dyn StreamTrait>,
+    stream: &mut dyn StreamTrait,
+    peer: &mut dyn StreamTrait,
     total_limiter: Limiter,
     id: String,
 ) -> ResultType<()> {
@@ -644,4 +700,85 @@ impl StreamTrait for tokio_tungstenite::WebSocketStream<TcpStream> {
     }
 
     fn set_raw(&mut self) {}
+}
+
+#[cfg(test)]
+mod pairing_tests {
+    use super::*;
+    use tokio::sync::Barrier;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn simultaneous_arrivals_have_one_owner() {
+        let peers = Arc::new(WaitingPeers::default());
+        for _ in 0..256 {
+            let barrier = Arc::new(Barrier::new(2));
+            let launch = |stream| {
+                let peers = peers.clone();
+                let barrier = barrier.clone();
+                tokio::spawn(async move {
+                    barrier.wait().await;
+                    arrive(&peers, "pair", stream, PAIR_TIMEOUT).await
+                })
+            };
+            let (a, b) = tokio::join!(launch(1), launch(2));
+            let ticket = match (a.unwrap(), b.unwrap()) {
+                (Arrival::Waiting(t), Arrival::Paired(2, 1))
+                | (Arrival::Paired(1, 2), Arrival::Waiting(t)) => t,
+                _ => panic!("expected exactly one owner of both streams"),
+            };
+            // Deliberately start waiting only after the other task has finished.
+            tokio::time::timeout(Duration::from_secs(1), wait_for_pair(&peers, "pair", ticket))
+                .await
+                .expect("lost early notification");
+            assert!(peers.lock().await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn unrelated_ids_do_not_pair() {
+        let peers = WaitingPeers::default();
+        for (id, n) in [("a", 1), ("b", 2)] {
+            assert!(matches!(
+                arrive(&peers, id, n, PAIR_TIMEOUT).await,
+                Arrival::Waiting(_)
+            ));
+        }
+        assert!(matches!(
+            arrive(&peers, "b", 3, PAIR_TIMEOUT).await,
+            Arrival::Paired(3, 2)
+        ));
+        assert!(matches!(
+            arrive(&peers, "a", 4, PAIR_TIMEOUT).await,
+            Arrival::Paired(4, 1)
+        ));
+        assert!(peers.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn expired_waiter_is_removed() {
+        let peers = WaitingPeers::default();
+        let Arrival::Waiting(ticket) = arrive(&peers, "pair", 1, Duration::ZERO).await else {
+            panic!("missing waiter");
+        };
+        wait_for_pair(&peers, "pair", ticket).await;
+        assert!(peers.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn delayed_timeout_preserves_replacement() {
+        let peers = WaitingPeers::default();
+        let Arrival::Waiting(old) = arrive(&peers, "pair", 1, Duration::ZERO).await else {
+            panic!("missing waiter");
+        };
+        assert!(matches!(
+            arrive(&peers, "pair", 2, PAIR_TIMEOUT).await,
+            Arrival::Waiting(_)
+        ));
+        wait_for_pair(&peers, "pair", old).await;
+        assert!(matches!(
+            arrive(&peers, "pair", 3, PAIR_TIMEOUT).await,
+            Arrival::Paired(3, 2)
+        ));
+        assert!(peers.lock().await.is_empty());
+    }
 }
