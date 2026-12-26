@@ -1,0 +1,619 @@
+--- a/cmd/apimain.go
++++ b/cmd/apimain.go
+@@ -309,6 +309,16 @@
+ 		}
+ 	}
+ 
++	// Isolated additive migration: existing audit records and general schema
++	// version remain unchanged. Refuse startup if receipts cannot be stored.
++	if err := db.AutoMigrate(&model.AuditReceipt{}); err != nil {
++		global.Logger.Fatal("audit receipt migration failed")
++	}
++	audit, err := service.ProtectExistingAudits(db)
++	if err != nil {
++		global.Logger.Fatal("audit history boundary unavailable")
++	}
++	service.AllService.AuditService = audit
+ }
+ func Migrate(version uint) {
+ 	global.Logger.Info("Migrating....", version)
+--- a/http/controller/api/audit.go
++++ b/http/controller/api/audit.go
+@@ -1,84 +1,67 @@
+ package api
+ 
+ import (
+-	"github.com/gin-gonic/gin"
+-	"github.com/gin-gonic/gin/binding"
+-	request "github.com/lejianwen/rustdesk-api/v2/http/request/api"
+-	"github.com/lejianwen/rustdesk-api/v2/http/response"
+-	"github.com/lejianwen/rustdesk-api/v2/model"
+-	"github.com/lejianwen/rustdesk-api/v2/service"
+-	"time"
++    "errors"
++    "net/http"
++
++    "github.com/gin-gonic/gin"
++    "github.com/gin-gonic/gin/binding"
++    request "github.com/lejianwen/rustdesk-api/v2/http/request/api"
++    "github.com/lejianwen/rustdesk-api/v2/service"
+ )
+ 
+-type Audit struct {
++type Audit struct {}
++
++// Audit events are the exception to the management API JSON success envelope:
++// the existing RustDesk client acknowledges an empty 2xx body.
++// Storage failures must not be acknowledged as success.
++func auditResult(c *gin.Context, err error) {
++    switch {
++    case err == nil:
++        c.Status(http.StatusOK)
++    case errors.Is(err, service.ErrAuditInvalid):
++        c.JSON(http.StatusBadRequest, gin.H{"error": "invalid audit event"})
++    case errors.Is(err, service.ErrAuditConflict):
++        c.JSON(http.StatusConflict, gin.H{"error": "audit event conflict"})
++    default:
++        c.JSON(http.StatusServiceUnavailable, gin.H{"error": "audit storage unavailable; retry"})
++    }
+ }
+ 
+ // AuditConn
+ // @Tags 审计
+ // @Summary 审计连接
+ // @Description 审计连接
+-// @Accept  json
+-// @Produce  json
++// @Accept json
++// @Produce json
+ // @Param body body request.AuditConnForm true "审计连接"
+ // @Success 200 {string} string ""
+-// @Failure 500 {object} response.Response
++// @Failure 503 {object} response.ErrorResponse
+ // @Router /audit/conn [post]
+ func (a *Audit) AuditConn(c *gin.Context) {
+-	af := &request.AuditConnForm{}
+-	err := c.ShouldBindBodyWith(af, binding.JSON)
+-	if err != nil {
+-		response.Error(c, response.TranslateMsg(c, "ParamsError")+err.Error())
+-		return
+-	}
+-	/*ttt := &gin.H{}
+-	c.ShouldBindBodyWith(ttt, binding.JSON)
+-	fmt.Println(ttt)*/
+-	ac := af.ToAuditConn()
+-	if af.Action == model.AuditActionNew {
+-		service.AllService.AuditService.CreateAuditConn(ac)
+-	} else if af.Action == model.AuditActionClose {
+-		ex := service.AllService.AuditService.InfoByPeerIdAndConnId(af.Id, af.ConnId)
+-		if ex.Id != 0 {
+-			ex.CloseTime = time.Now().Unix()
+-			service.AllService.AuditService.UpdateAuditConn(ex)
+-		}
+-	} else if af.Action == "" {
+-		ex := service.AllService.AuditService.InfoByPeerIdAndConnId(af.Id, af.ConnId)
+-		if ex.Id != 0 {
+-			up := &model.AuditConn{
+-				IdModel:   model.IdModel{Id: ex.Id},
+-				FromPeer:  ac.FromPeer,
+-				FromName:  ac.FromName,
+-				SessionId: ac.SessionId,
+-				Type:      ac.Type,
+-			}
+-			service.AllService.AuditService.UpdateAuditConn(up)
+-		}
+-	}
+-	response.Success(c, "")
++    af := &request.AuditConnForm{}
++    if err := c.ShouldBindBodyWith(af, binding.JSON); err != nil {
++        auditResult(c, service.ErrAuditInvalid)
++        return
++    }
++    auditResult(c, service.AllService.AuditService.RecordAuditConn(af.ToAuditConn(), af.Nonce))
+ }
+ 
+ // AuditFile
+ // @Tags 审计
+ // @Summary 审计文件
+ // @Description 审计文件
+-// @Accept  json
+-// @Produce  json
++// @Accept json
++// @Produce json
+ // @Param body body request.AuditFileForm true "审计文件"
+ // @Success 200 {string} string ""
+-// @Failure 500 {object} response.Response
++// @Failure 503 {object} response.ErrorResponse
+ // @Router /audit/file [post]
+ func (a *Audit) AuditFile(c *gin.Context) {
+-	aff := &request.AuditFileForm{}
+-	err := c.ShouldBindBodyWith(aff, binding.JSON)
+-	if err != nil {
+-		response.Error(c, response.TranslateMsg(c, "ParamsError")+err.Error())
+-		return
+-	}
+-	//ttt := &gin.H{}
+-	//c.ShouldBindBodyWith(ttt, binding.JSON)
+-	//fmt.Println(ttt)
+-	af := aff.ToAuditFile()
+-	service.AllService.AuditService.CreateAuditFile(af)
+-	response.Success(c, "")
++    af := &request.AuditFileForm{}
++    if err := c.ShouldBindBodyWith(af, binding.JSON); err != nil {
++        auditResult(c, service.ErrAuditInvalid)
++        return
++    }
++    auditResult(c, service.AllService.AuditService.RecordAuditFile(af.ToAuditFile(), af.Nonce))
+ }
+--- /dev/null
++++ b/http/controller/api/audit_receipt_test.go
+@@ -0,0 +1,193 @@
++package api
++
++import (
++    "net/http"
++    "net/http/httptest"
++    "path/filepath"
++    "strings"
++    "sync"
++    "testing"
++
++    "github.com/gin-gonic/gin"
++    "github.com/lejianwen/rustdesk-api/v2/model"
++    "github.com/lejianwen/rustdesk-api/v2/service"
++    "gorm.io/driver/sqlite"
++    "gorm.io/gorm"
++)
++
++func newAuditFixture(t *testing.T) (*gin.Engine, *gorm.DB) {
++    t.Helper()
++    db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "audit-test.db")), &gorm.Config{})
++    if err != nil {
++        t.Fatal(err)
++    }
++    sqlDB, err := db.DB()
++    if err != nil {
++        t.Fatal(err)
++    }
++    sqlDB.SetMaxOpenConns(1)
++    if err := db.AutoMigrate(&model.AuditConn{}, &model.AuditFile{}, &model.AuditReceipt{}); err != nil {
++        t.Fatal(err)
++    }
++    prevDB, prevService := service.DB, service.AllService
++    service.DB = db
++    service.AllService = &service.Service{AuditService: &service.AuditService{}}
++    t.Cleanup(func() {
++        service.DB, service.AllService = prevDB, prevService
++        sqlDB.Close()
++    })
++    gin.SetMode(gin.TestMode)
++    router := gin.New()
++    a := &Audit{}
++    router.POST("/api/audit/conn", a.AuditConn)
++    router.POST("/api/audit/file", a.AuditFile)
++    return router, db
++}
++
++func auditPost(router *gin.Engine, path, body string) *httptest.ResponseRecorder {
++    req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
++    req.Header.Set("Content-Type", "application/json")
++    res := httptest.NewRecorder()
++    router.ServeHTTP(res, req)
++    return res
++}
++
++func auditCount(t *testing.T, db *gorm.DB, target any, expected int64) {
++    t.Helper()
++    var count int64
++    if err := db.Model(target).Count(&count).Error; err != nil {
++        t.Fatal(err)
++    }
++    if count != expected {
++        t.Fatalf("got count %d, want %d", count, expected)
++    }
++}
++
++func assertAuditAck(t *testing.T, r *httptest.ResponseRecorder) {
++    t.Helper()
++    if r.Code != http.StatusOK || r.Body.Len() != 0 {
++        t.Fatalf("expected stock client empty 200; got %d, %q", r.Code, r.Body.String())
++    }
++}
++
++const newEvent = `{"action":"new","id":"synthetic-peer","uuid":"synthetic-device","conn_id":71,"ip":"2001:db8::1","nonce":"synthetic-new-1"}`
++
++func TestAuditReceiptDuplicateAndDistinctSessions(t *testing.T) {
++    r, db := newAuditFixture(t)
++    for i := 0; i < 3; i++ {
++        assertAuditAck(t, auditPost(r, "/api/audit/conn", newEvent))
++    }
++    auditCount(t, db, &model.AuditConn{}, 1)
++    auditCount(t, db, &model.AuditReceipt{}, 1)
++    // Separate nonce is a distinct audit event even with a reused local ID.
++    assertAuditAck(t, auditPost(r, "/api/audit/conn",
++        strings.Replace(newEvent, "synthetic-new-1", "synthetic-new-2", 1)))
++    auditCount(t, db, &model.AuditConn{}, 2)
++}
++
++func TestAuditReceiptConcurrentRetries(t *testing.T) {
++    r, db := newAuditFixture(t)
++    const count = 12
++    results := make(chan *httptest.ResponseRecorder, count)
++    var wg sync.WaitGroup
++    for i := 0; i < count; i++ {
++        wg.Add(1)
++        go func() {
++            defer wg.Done()
++            results <- auditPost(r, "/api/audit/conn", newEvent)
++        }()
++    }
++    wg.Wait()
++    close(results)
++    for res := range results {
++        assertAuditAck(t, res)
++    }
++    auditCount(t, db, &model.AuditConn{}, 1)
++    auditCount(t, db, &model.AuditReceipt{}, 1)
++}
++
++func TestAuditReceiptConflictingPayloadRejected(t *testing.T) {
++    r, db := newAuditFixture(t)
++    assertAuditAck(t, auditPost(r, "/api/audit/conn", newEvent))
++    changed := strings.Replace(newEvent, "2001:db8::1", "2001:db8::2", 1)
++    res := auditPost(r, "/api/audit/conn", changed)
++    if res.Code != http.StatusConflict {
++        t.Fatalf("got status %d", res.Code)
++    }
++    auditCount(t, db, &model.AuditConn{}, 1)
++}
++
++func TestAuditReceiptStorageFailureRollsBack(t *testing.T) {
++    r, db := newAuditFixture(t)
++    // This database is synthetic and isolated in t.TempDir().
++    if err := db.Migrator().DropTable(&model.AuditConn{}); err != nil {
++        t.Fatal(err)
++    }
++    if res := auditPost(r, "/api/audit/conn", newEvent); res.Code != http.StatusServiceUnavailable {
++        t.Fatalf("failure falsely acknowledged: %d %s", res.Code, res.Body.String())
++    }
++    auditCount(t, db, &model.AuditReceipt{}, 0)
++    if err := db.AutoMigrate(&model.AuditConn{}); err != nil {
++        t.Fatal(err)
++    }
++    assertAuditAck(t, auditPost(r, "/api/audit/conn", newEvent))
++    auditCount(t, db, &model.AuditConn{}, 1)
++    auditCount(t, db, &model.AuditReceipt{}, 1)
++}
++
++func TestAuditReceiptMetadataAndCloseAreSeparateEvents(t *testing.T) {
++    r, db := newAuditFixture(t)
++    assertAuditAck(t, auditPost(r, "/api/audit/conn", newEvent))
++    meta := `{"id":"synthetic-peer","uuid":"synthetic-device","conn_id":71,"peer":["synthetic-other","Test"],"session_id":9,"type":2,"nonce":"synthetic-meta-1"}`
++    closed := `{"action":"close","id":"synthetic-peer","uuid":"synthetic-device","conn_id":71,"session_id":9,"nonce":"synthetic-close-1"}`
++    for i := 0; i < 2; i++ {
++        assertAuditAck(t, auditPost(r, "/api/audit/conn", meta))
++        assertAuditAck(t, auditPost(r, "/api/audit/conn", closed))
++    }
++    var entry model.AuditConn
++    if err := db.First(&entry).Error; err != nil {
++        t.Fatal(err)
++    }
++    if entry.FromPeer != "synthetic-other" || entry.SessionId != "9" || entry.CloseTime == 0 || entry.Type != 2 {
++        t.Fatalf("metadata/close missing")
++    }
++    auditCount(t, db, &model.AuditConn{}, 1)
++    auditCount(t, db, &model.AuditReceipt{}, 3)
++}
++
++func TestAuditReceiptOutOfOrderEventNotAcknowledged(t *testing.T) {
++    r, db := newAuditFixture(t)
++    closed := `{"action":"close","id":"synthetic-peer","uuid":"synthetic-device","conn_id":71,"nonce":"synthetic-close-1"}`
++    if res := auditPost(r, "/api/audit/conn", closed); res.Code != http.StatusServiceUnavailable {
++        t.Fatalf("missing connection acknowledged: %d", res.Code)
++    }
++    auditCount(t, db, &model.AuditReceipt{}, 0)
++    assertAuditAck(t, auditPost(r, "/api/audit/conn", newEvent))
++    assertAuditAck(t, auditPost(r, "/api/audit/conn", closed))
++    auditCount(t, db, &model.AuditReceipt{}, 2)
++}
++
++func TestAuditReceiptLegacyAndFileCompatibility(t *testing.T) {
++    r, db := newAuditFixture(t)
++    legacy := `{"action":"new","id":"legacy-synthetic","conn_id":8}`
++    assertAuditAck(t, auditPost(r, "/api/audit/conn", legacy))
++    auditCount(t, db, &model.AuditConn{}, 1)
++    auditCount(t, db, &model.AuditReceipt{}, 0)
++    file := `{"id":"synthetic-peer","uuid":"synthetic-device","peer_id":"other","info":"{\"ip\":\"2001:db8::1\",\"name\":\"test\",\"num\":1}","is_file":true,"path":"synthetic.txt","nonce":"synthetic-file-1"}`
++    for i := 0; i < 3; i++ {
++        assertAuditAck(t, auditPost(r, "/api/audit/file", file))
++    }
++    auditCount(t, db, &model.AuditFile{}, 1)
++    auditCount(t, db, &model.AuditReceipt{}, 1)
++}
++
++func TestAuditReceiptInvalidInputNotAcknowledged(t *testing.T) {
++    r, db := newAuditFixture(t)
++    for _, body := range []string{`{`, `{"action":"unsupported","id":"synthetic-peer"}`, `{"action":"new","id":""}`} {
++        if res := auditPost(r, "/api/audit/conn", body); res.Code != http.StatusBadRequest {
++            t.Fatalf("invalid input acknowledged: %d", res.Code)
++        }
++    }
++    auditCount(t, db, &model.AuditReceipt{}, 0)
++    auditCount(t, db, &model.AuditConn{}, 0)
++}
+--- /dev/null
++++ b/http/controller/api/pilot_audit_test.go
+@@ -0,0 +1,52 @@
++package api
++
++import (
++	"reflect"
++	"strings"
++	"testing"
++
++	"github.com/lejianwen/rustdesk-api/v2/model"
++	"github.com/lejianwen/rustdesk-api/v2/service"
++)
++
++func TestPilotProtectsReusedAuditIDs(t *testing.T) {
++	router, db := newAuditFixture(t)
++	const path = "/api/audit/conn"
++	post := func(body string) { assertAuditAck(t, auditPost(router, path, body)) }
++	post(newEvent)
++	var old model.AuditConn
++	if err := db.First(&old).Error; err != nil {
++		t.Fatal(err)
++	}
++	s, err := service.ProtectExistingAudits(db)
++	if err != nil {
++		t.Fatal(err)
++	}
++	service.AllService.AuditService = s
++	closeEvent := `{"action":"close","id":"synthetic-peer","uuid":"synthetic-device","conn_id":71,"nonce":"close-b","session_id":18446744073709551614}`
++	if auditPost(router, path, closeEvent).Code != 503 {
++		t.Fatal("missing new event must not touch an old row")
++	}
++	next := strings.Replace(newEvent, "synthetic-new-1", "synthetic-new-2", 1)
++	for i := 0; i < 3; i++ {
++		post(next)
++	}
++	meta := `{"id":"synthetic-peer","uuid":"synthetic-device","conn_id":71,"peer":["synthetic-viewer","Test"],"session_id":18446744073709551614,"nonce":"meta-b"}`
++	post(meta)
++	if auditPost(router, path, strings.Replace(closeEvent, "18446744073709551614", "2", 1)).Code != 409 {
++		t.Fatal("conflicting close")
++	}
++	post(closeEvent)
++	post(closeEvent)
++	if auditPost(router, path, strings.Replace(meta, "meta-b", "late", 1)).Code != 409 {
++		t.Fatal("late metadata")
++	}
++	var all []model.AuditConn
++	if err := db.Order("id").Find(&all).Error; err != nil {
++		t.Fatal(err)
++	}
++	if len(all) != 2 || !reflect.DeepEqual(all[0], old) || all[1].CloseTime == 0 ||
++		all[1].SessionId != "18446744073709551614" || all[1].FromPeer != "synthetic-viewer" {
++		t.Fatal("old audit row changed or new session not preserved exactly")
++	}
++}
+--- a/http/request/api/audit.go
++++ b/http/request/api/audit.go
+@@ -8,12 +8,13 @@
+ )
+ 
+ type AuditConnForm struct {
++	Nonce     string   `json:"nonce"`
+ 	Action    string   `json:"action"`
+ 	ConnId    int64    `json:"conn_id"`
+ 	Id        string   `json:"id"`
+ 	Peer      []string `json:"peer"`
+ 	Ip        string   `json:"ip"`
+-	SessionId float64  `json:"session_id"`
++	SessionId uint64   `json:"session_id"`
+ 	Type      int      `json:"type"`
+ 	Uuid      string   `json:"uuid"`
+ }
+@@ -27,7 +28,7 @@
+ 			fn = a.Peer[1]
+ 		}
+ 	}
+-	ssid := strconv.FormatFloat(a.SessionId, 'f', -1, 64)
++	ssid := strconv.FormatUint(a.SessionId, 10)
+ 	return &model.AuditConn{
+ 		Action:    a.Action,
+ 		ConnId:    a.ConnId,
+@@ -42,6 +43,7 @@
+ }
+ 
+ type AuditFileForm struct {
++	Nonce  string `json:"nonce"`
+ 	Id     string `json:"id"`
+ 	Info   string `json:"info"`
+ 	IsFile bool   `json:"is_file"`
+--- a/model/audit.go
++++ b/model/audit.go
+@@ -1,4 +1,6 @@
+ package model
++
++import "time"
+ 
+ const (
+ 	AuditActionNew   = "new"
+@@ -44,3 +46,12 @@
+ 	AuditFiles []*AuditFile `json:"list"`
+ 	Pagination
+ }
++
++/* AuditReceipt records a successfully committed client audit event. The
++   receipt and its corresponding audit mutation commit in one transaction.
++   Only digests are retained; the original record remains in the audit table. */
++type AuditReceipt struct {
++    Key string `gorm:"primaryKey;size:64" json:"-"`
++    PayloadHash string `gorm:"size:64;not null" json:"-"`
++    CreatedAt time.Time
++}
+--- a/service/audit.go
++++ b/service/audit.go
+@@ -6,6 +6,18 @@
+ )
+ 
+ type AuditService struct {
++	protectThrough uint
++}
++
++// Set once, before serving requests. Old installations can have multiple
++// open rows with the same machine and local counter. Even a missing "new"
++// event must never let a late update select a pre-cutover row.
++func ProtectExistingAudits(db *gorm.DB) (*AuditService, error) {
++	var max struct{ Value uint }
++	if err := db.Model(&model.AuditConn{}).Select("COALESCE(MAX(id),0) AS value").Scan(&max).Error; err != nil {
++		return nil, err
++	}
++	return &AuditService{protectThrough: max.Value}, nil
+ }
+ 
+ func (as *AuditService) AuditConnList(page, pageSize uint, where func(tx *gorm.DB)) (res *model.AuditConnList) {
+--- /dev/null
++++ b/service/audit_receipt.go
+@@ -0,0 +1,141 @@
++package service
++
++import (
++	"crypto/sha256"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"time"
++
++	"github.com/lejianwen/rustdesk-api/v2/model"
++	"gorm.io/gorm"
++	"gorm.io/gorm/clause"
++)
++
++var (
++	ErrAuditInvalid  = errors.New("invalid audit event")
++	ErrAuditConflict = errors.New("audit event nonce conflict")
++	ErrAuditMissing  = errors.New("audit connection not yet recorded")
++)
++
++// Record one event transactionally. The client's optional nonce is a
++// per-record retry identifier, not a credential or authorization proof.
++// A duplicate is acknowledged only after the original transaction committed.
++func commitAuditEvent(db *gorm.DB, kind, nonce string, event any, apply func(*gorm.DB) error) error {
++	if db == nil {
++		return errors.New("audit storage unavailable")
++	}
++	if len(nonce) > 128 {
++		return ErrAuditInvalid
++	}
++	if nonce == "" {
++		// Older clients do not supply a nonce; keep their event handling
++		// compatible, but still propagate every storage error.
++		return db.Transaction(apply)
++	}
++	encoded, err := json.Marshal(event)
++	if err != nil {
++		return err
++	}
++	key := sha256.Sum256([]byte(kind + "\x00" + nonce))
++	fingerprint := sha256.Sum256(encoded)
++	receipt := model.AuditReceipt{
++		Key:         hex.EncodeToString(key[:]),
++		PayloadHash: hex.EncodeToString(fingerprint[:]),
++	}
++	return db.Transaction(func(tx *gorm.DB) error {
++		result := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&receipt)
++		if result.Error != nil {
++			return result.Error
++		}
++		if result.RowsAffected == 0 {
++			var committed model.AuditReceipt
++			if err := tx.Where(&model.AuditReceipt{Key: receipt.Key}).First(&committed).Error; err != nil {
++				return err
++			}
++			if committed.PayloadHash != receipt.PayloadHash {
++				return ErrAuditConflict
++			}
++			return nil
++		}
++		return apply(tx)
++	})
++}
++
++// RecordAuditConn preserves separate new, metadata, and close events.
++// The nonce prevents retry duplicates, without collapsing distinct sessions.
++func (as *AuditService) RecordAuditConn(event *model.AuditConn, nonce string) error {
++	if event == nil || event.PeerId == "" {
++		return ErrAuditInvalid
++	}
++	if event.Action != model.AuditActionNew &&
++		event.Action != model.AuditActionClose && event.Action != "" {
++		return ErrAuditInvalid
++	}
++	// Copy the caller's input: GORM fills in database-generated fields on
++	// insertion. That mutation must not affect the retry fingerprint.
++	record := *event
++	return commitAuditEvent(DB, "conn", nonce, event, func(tx *gorm.DB) error {
++		if record.Action == model.AuditActionNew {
++			return tx.Create(&record).Error
++		}
++		if as == nil {
++			return ErrAuditMissing
++		}
++		query := tx.Where("id > ? AND peer_id = ? AND conn_id = ? AND uuid = ?",
++			as.protectThrough, record.PeerId, record.ConnId, record.Uuid)
++		// Resolve a reused connection ID to its most recent record, rather
++		// than modifying an old session with the same local ID.
++		var existing model.AuditConn
++		err := query.Order("id DESC").First(&existing).Error
++		if errors.Is(err, gorm.ErrRecordNotFound) {
++			return ErrAuditMissing
++		}
++		if err != nil {
++			return err
++		}
++		if existing.SessionId != "" && existing.SessionId != "0" &&
++			record.SessionId != existing.SessionId {
++			return ErrAuditConflict
++		}
++		// A retry with the same nonce was already handled by commitAuditEvent.
++		// Do not persist a receipt for an update that lost a concurrent close.
++		update := func(q *gorm.DB) error {
++			if q.Error != nil {
++				return q.Error
++			}
++			if q.RowsAffected != 1 {
++				return ErrAuditConflict
++			}
++			return nil
++		}
++		if record.Action == model.AuditActionClose {
++			if existing.CloseTime != 0 {
++				return nil
++			}
++			return update(tx.Model(&model.AuditConn{}).
++				Where("id = ? AND close_time = ?", existing.Id, 0).
++				Update("close_time", time.Now().Unix()))
++		}
++		if existing.CloseTime != 0 {
++			return ErrAuditConflict
++		}
++		return update(tx.Model(&model.AuditConn{}).Where("id = ? AND close_time = ?", existing.Id, 0).
++			Updates(&model.AuditConn{
++				FromPeer:  record.FromPeer,
++				FromName:  record.FromName,
++				SessionId: record.SessionId,
++				Type:      record.Type,
++			}))
++	})
++}
++
++func (as *AuditService) RecordAuditFile(event *model.AuditFile, nonce string) error {
++	if event == nil || event.PeerId == "" {
++		return ErrAuditInvalid
++	}
++	record := *event
++	return commitAuditEvent(DB, "file", nonce, event, func(tx *gorm.DB) error {
++		return tx.Create(&record).Error
++	})
++}

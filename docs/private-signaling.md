@@ -112,6 +112,37 @@ These are setup limits, not a way to disconnect an established session.
   uses the stock retry/relay mechanism. Attempts and late-answer guards last
   15 s, capped at 128. With `P2P_ROUTE_REVIEW=Y`, `p2p_verified_v1` events are
   fixed names, bounded and time-limited, not identity-bearing session records.
+  In trust mode `p2p_gate_v1` uses the same route budget before an extension
+  is admitted. `encrypted` describes the signaling socket, `keyed` requires
+  both server key checks, `policy` means direct is permitted, `supported`
+  and `desktop` reflect version and connection type. `login`, `rtc`, `udp`
+  and `v6` indicate **field presence only**, not successful login, validated
+  addresses or a valid SDP. The fields belong to one request, not one user.
+  A separate TCP-only round is normal. `grant_unavailable`, `pair_mismatch`,
+  `target_unregistered`, `target_pin_denied`, `viewer_identity_unavailable`
+  and `proof_unavailable` distinguish later failures. Neither an ICE field
+  nor a private identity response is evidence of direct data transport.
+
+For a controller-only iOS login the optional management adapter may use a
+separately confirmed, time-limited viewer binding instead of a managed target
+record. It must verify the current login, account, device and absence of any
+conflicting device. Do not invent a managed peer, change ownership or accept
+a client-supplied endpoint. This does not remove the independent pair grant,
+encrypted target registration, process witness or original control consent.
+
+For that opt-in only, `P2P_IOS_VIEWER_DIR` in the API is a separate read-only
+Linux mount (0700, service UID), **not** its socket directory or the grant
+directory. On the trusted host `tools/p2p/ios_viewer.py` takes `--dir` for
+the writable side, `--profile` for a private 0600 JSON file containing only
+`user_id`, `viewer_id`, `viewer_uuid`, `--anchor` for an operator-verified
+historical account login row, and `--login` for the newly confirmed login
+row of that same device. Never pick rows by recency alone. It requires
+`--viewer-confirmed`, a dedicated stdin pipe and `--seconds` (1–300).
+EOF revokes the pin. The file contains a binding digest, not a credential.
+Do not re-use a pin after a crash; inspect stale files before a new approval.
+No `peers` row, new account or ownership transfer is needed. A normal fresh
+opaque login is required if the client still holds a legacy credential.
+This pin alone authorizes neither forwarding an offer nor remote control.
 
 Run `python3 -B tools/p2p/test_approval.py -v` to test the local pipe, policy
 and filtering without reading any real desktop or connecting to any host.

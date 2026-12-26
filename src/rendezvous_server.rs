@@ -614,10 +614,17 @@ impl RendezvousServer {
                     if let (Some(target), Some(rendezvous_message::Union::PunchHole(base))) =
                         (dest, &msg.union)
                     {
-                        if encrypted
-                            && !key.is_empty()
+                        if self.direct.enabled()
                             && self
-                                .verified_offer(addr, target, &ph, base, out)
+                                .verified_offer(
+                                    addr,
+                                    target,
+                                    &ph,
+                                    base,
+                                    out,
+                                    encrypted,
+                                    !key.is_empty(),
+                                )
                                 .await
                                 .is_some()
                         {

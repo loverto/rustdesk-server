@@ -231,6 +231,55 @@ pub(super) fn stock(version: &str) -> bool {
     matches!(version, "1.5.4" | "1.5.5")
 }
 
+// A field being present says nothing about its validity. This is strictly
+// a precondition check, before reading grants, parsing SDP or contacting IPC.
+// No client-supplied text, lengths, identity or endpoints in the diagnostic.
+#[derive(Debug, PartialEq)]
+struct RequestGate {
+    encrypted: bool,
+    keyed: bool,
+    policy: bool,
+    supported: bool,
+    desktop: bool,
+    login: bool,
+    rtc: bool,
+    udp: bool,
+    v6: bool,
+}
+
+impl RequestGate {
+    fn new(ph: &PunchHoleRequest, encrypted: bool, keyed: bool, relay: bool) -> Self {
+        Self {
+            encrypted,
+            keyed,
+            policy: !relay && !ph.force_relay,
+            supported: stock(&ph.version),
+            desktop: ph.conn_type.enum_value().ok() == Some(ConnType::DEFAULT_CONN),
+            login: !ph.token.is_empty(),
+            rtc: ph
+                .unknown_fields()
+                .iter()
+                .any(|(n, _)| n == wire::REQUEST_OFFER),
+            udp: ph.udp_port > 0,
+            v6: !ph.socket_addr_v6.is_empty(),
+        }
+    }
+
+    fn eligible(&self) -> bool {
+        self.encrypted && self.keyed && self.policy && self.supported && self.desktop && self.login
+    }
+
+    fn record(&self) {
+        if review(&ROUTE_BUDGET) {
+            log::info!(
+                "p2p_gate_v1 encrypted={} keyed={} policy={} supported={} desktop={} login={} rtc={} udp={} v6={}",
+                self.encrypted, self.keyed, self.policy, self.supported, self.desktop,
+                self.login, self.rtc, self.udp, self.v6
+            );
+        }
+    }
+}
+
 impl RendezvousServer {
     // The witness can lag behind the first datagram. Never stall the main
     // registration/NAT loop while waiting for it. No arbitrary UDP downlink.
@@ -315,8 +364,8 @@ impl RendezvousServer {
                 .is_some_and(|entry| entry.id == g.target_id && out.same_channel(&entry.out))
     }
 
-    /// Only entered after the existing key, account, online state and LAN
-    /// checks. A miss leaves the original instruction untouched.
+    /// The outer handler verified the existing key/login policy and found
+    /// an online target. A miss leaves the original instruction untouched.
     pub(super) async fn verified_offer(
         &self,
         addr: SocketAddr,
@@ -324,29 +373,27 @@ impl RendezvousServer {
         ph: &PunchHoleRequest,
         base: &PunchHole,
         out: &Out,
+        encrypted: bool,
+        has_key: bool,
     ) -> Option<()> {
-        if !self.direct.enabled()
-            || self.inner.sk.is_none()
-            || ph.force_relay
-            || self.is_lan(addr) != self.is_lan(registered)
-            || ALWAYS_USE_RELAY.load(Ordering::SeqCst)
-            || !stock(&ph.version)
-            || ph.conn_type.enum_value().ok() != Some(ConnType::DEFAULT_CONN)
-            || ph.token.is_empty()
-        {
+        let gate = RequestGate::new(
+            ph,
+            encrypted,
+            has_key && self.inner.sk.is_some(),
+            self.is_lan(addr) != self.is_lan(registered) || ALWAYS_USE_RELAY.load(Ordering::SeqCst),
+        );
+        gate.record();
+        if !self.direct.enabled() || !gate.eligible() {
             return None;
         }
         let addr = try_into_v4(addr);
         let registered = try_into_v4(registered);
-        let has_offer = ph
-            .unknown_fields()
-            .iter()
-            .any(|(n, _)| n == wire::REQUEST_OFFER);
+        let has_offer = gate.rtc;
         event(if has_offer {
             "request_rtc"
-        } else if ph.udp_port > 0 {
+        } else if gate.udp {
             "request_udp"
-        } else if !ph.socket_addr_v6.is_empty() {
+        } else if gate.v6 {
             "request_v6"
         } else {
             "request_tcp"
@@ -354,15 +401,35 @@ impl RendezvousServer {
         if !has_offer && ph.udp_port == 0 && ph.socket_addr_v6.is_empty() {
             return None;
         }
-        let _slot = self.direct.checks.try_acquire().ok()?;
-        let g = self.direct.trust.grant()?;
+        let Ok(_slot) = self.direct.checks.try_acquire() else {
+            event("checks_busy");
+            return None;
+        };
+        let Some(g) = self.direct.trust.grant() else {
+            event("grant_unavailable");
+            return None;
+        };
         if g.viewer_ip != addr.ip() || g.target_id != ph.id || g.target_ip != registered.ip() {
+            event("pair_mismatch");
             return None;
         }
-        let target = self.direct.lock().registered.get(&registered)?.out.clone();
-        if !self.pinned_control(&g, registered, &target).await
-            || !self.direct.trust.logged_in(&g, &ph.token).await
-        {
+        let target = self
+            .direct
+            .lock()
+            .registered
+            .get(&registered)
+            .map(|r| r.out.clone());
+        let Some(target) = target else {
+            event("target_unregistered");
+            return None;
+        };
+        if !self.pinned_control(&g, registered, &target).await {
+            event("target_pin_denied");
+            event("identity_denied");
+            return None;
+        }
+        if !self.direct.trust.logged_in(&g, &ph.token).await {
+            event("viewer_identity_unavailable");
             event("identity_denied");
             return None;
         }
@@ -404,7 +471,10 @@ impl RendezvousServer {
         } else {
             return None;
         };
-        let evidence = self.direct.trust.sockets(&g)?;
+        let Some(evidence) = self.direct.trust.sockets(&g) else {
+            event("proof_unavailable");
+            return None;
+        };
         if !evidence.target_tcp.contains(&registered)
             || !self.pinned_control(&g, registered, &target).await
         {
@@ -836,6 +906,50 @@ impl Reply<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gate_preserves_every_precondition_independently_of_transports() {
+        for bits in 0u16..1024 {
+            let bit = |n: u32| bits & (1u16 << n) != 0;
+            let mut ph = PunchHoleRequest::new();
+            if bit(2) {
+                ph.version = "1.5.4".into();
+            }
+            if !bit(3) {
+                ph.conn_type = ConnType::FILE_TRANSFER.into();
+            }
+            if bit(4) {
+                ph.token = "synthetic".into();
+            }
+            ph.force_relay = bit(5);
+            if bit(7) {
+                wire::put(&mut ph, wire::REQUEST_OFFER, b"not an SDP");
+            }
+            if bit(8) {
+                ph.udp_port = 40001;
+            }
+            if bit(9) {
+                ph.socket_addr_v6 = vec![1].into();
+            }
+            let gate = RequestGate::new(&ph, bit(0), bit(1), bit(6));
+            assert_eq!(gate.eligible(), bits & 127 == 31);
+            assert_eq!((gate.rtc, gate.udp, gate.v6), (bit(7), bit(8), bit(9)));
+            assert!(wire::description(&ph, wire::REQUEST_OFFER, true).is_none());
+        }
+    }
+
+    #[test]
+    fn gate_never_admits_unknown_connection_type_or_version() {
+        let mut ph = PunchHoleRequest::new();
+        ph.token = "synthetic".into();
+        ph.version = "1.5.5".into();
+        assert!(RequestGate::new(&ph, true, true, false).eligible());
+        ph.version = "1.5.5-custom".into();
+        assert!(!RequestGate::new(&ph, true, true, false).eligible());
+        ph.version = "1.5.4".into();
+        ph.conn_type = hbb_common::protobuf::EnumOrUnknown::from_i32(999);
+        assert!(!RequestGate::new(&ph, true, true, false).eligible());
+    }
 
     #[test]
     fn registration_delivery_is_bound_and_cleanup_is_owner_safe() {

@@ -1,0 +1,1108 @@
+--- a/cmd/apimain.go
++++ b/cmd/apimain.go
+@@ -41,6 +41,10 @@
+ 	Use:   "apimain",
+ 	Short: "RUSTDESK API SERVER",
+ 	PersistentPreRun: func(cmd *cobra.Command, args []string) {
++		if !service.ValidIOSViewerMount() {
++			fmt.Fprintln(os.Stderr, "Expected a separate private read-only viewer directory and private identity socket")
++			os.Exit(1)
++		}
+ 		InitGlobal()
+ 	},
+ 	Run: func(cmd *cobra.Command, args []string) {
+--- /dev/null
++++ b/http/controller/api/ios_login_test.go
+@@ -0,0 +1,149 @@
++//go:build linux
++
++package api
++
++import (
++	"context"
++	"crypto/sha256"
++	"encoding/json"
++	"fmt"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/gin-gonic/gin"
++	"github.com/lejianwen/rustdesk-api/v2/config"
++	"github.com/lejianwen/rustdesk-api/v2/global"
++	appjwt "github.com/lejianwen/rustdesk-api/v2/lib/jwt"
++	"github.com/lejianwen/rustdesk-api/v2/model"
++	"github.com/lejianwen/rustdesk-api/v2/model/custom_types"
++	"github.com/lejianwen/rustdesk-api/v2/service"
++	"github.com/lejianwen/rustdesk-api/v2/utils"
++	"gorm.io/driver/sqlite"
++	"gorm.io/gorm"
++)
++
++// A normal handler login, not a manually inserted access token. No HTTP
++// listener or live account. The internal client uses an actual Unix socket.
++func TestPilotIOSAccountLoginToPrivateSocket(t *testing.T) {
++	must := func(err error) {
++		t.Helper()
++		if err != nil {
++			t.Fatal(err)
++		}
++	}
++	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "account.db")), &gorm.Config{})
++	must(err)
++	sql, err := db.DB()
++	must(err)
++	sql.SetMaxOpenConns(1)
++	defer sql.Close()
++	prevDB, prevService := service.DB, service.AllService
++	t.Cleanup(func() { service.DB, service.AllService = prevDB, prevService })
++	service.DB, service.AllService = db, &service.Service{}
++	router := gin.New()
++	must(db.AutoMigrate(&model.User{}, &model.UserToken{}, &model.Peer{}, &model.LoginLog{}))
++	c, j, v, g := service.Config, service.Jwt, global.Validator, global.Config
++	t.Cleanup(func() { service.Config, service.Jwt, global.Validator, global.Config = c, j, v, g })
++	global.Config = config.Config{}
++	global.Config.App.TokenExpire = time.Hour
++	service.Config = &global.Config
++	service.Jwt = appjwt.NewJwt("", time.Hour)
++	global.ApiInitValidator()
++	service.AllService.UserService = &service.UserService{}
++	service.AllService.PeerService = &service.PeerService{}
++	router.POST("/api/login", (&Login{}).Login)
++	root, pins := t.TempDir(), t.TempDir()
++	must(os.Chmod(root, 0700))
++	must(os.Chmod(pins, 0700))
++	path := filepath.Join(root, "id.sock")
++	t.Setenv("P2P_IDENTITY_SOCKET", path)
++	t.Setenv("P2P_IOS_VIEWER_DIR", pins)
++	pass, err := utils.EncryptPassword("fixture-local-only")
++	must(err)
++	user := model.User{Username: "fixture", Password: pass, Status: model.COMMON_STATUS_ENABLE}
++	must(db.Create(&user).Error)
++	history := model.LoginLog{UserId: user.Id, DeviceId: "123456789", Uuid: "mock-controller", Client: "client", Platform: "iOS", Type: "account"}
++	history.CreatedAt = custom_types.AutoTime(time.Now().Add(-time.Hour))
++	must(db.Create(&history).Error)
++	must(db.Create(&model.UserToken{UserId: user.Id, DeviceId: "unrelated", DeviceUuid: "other", ExpiredAt: 1}).Error)
++	srv, err := service.NewLocalP2PIdentityServer(path, db, nil)
++	must(err)
++	done := make(chan error, 1)
++	go func() { done <- srv.Serve() }()
++	defer func() {
++		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
++		defer cancel()
++		must(srv.Shutdown(ctx))
++		must(<-done)
++	}()
++	body := `{"username":"fixture","password":"fixture-local-only","id":"123456789","uuid":"mock-controller","autoLogin":true,"type":"account","deviceInfo":{"os":"iOS","type":"client"}}`
++	r := httptest.NewRecorder()
++	request := httptest.NewRequest(http.MethodPost, "/api/login", strings.NewReader(body))
++	request.Header.Set("Content-Type", "application/json")
++	router.ServeHTTP(r, request)
++	var login struct {
++		AccessToken string `json:"access_token"`
++	}
++	if r.Code != 200 || json.Unmarshal(r.Body.Bytes(), &login) != nil || len(login.AccessToken) != 47 {
++		t.Fatal("normal login failed")
++	}
++	var latest model.LoginLog
++	must(db.Last(&latest).Error)
++	if latest.UserTokenId == user.Id || latest.Id == history.Id {
++		t.Fatal("login not linked")
++	}
++	tr := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
++		return (&net.Dialer{}).DialContext(ctx, "unix", path)
++	}}
++	defer tr.CloseIdleConnections()
++	client := &http.Client{Transport: tr, Timeout: time.Second}
++	check := func(status int) {
++		t.Helper()
++		req, err := http.NewRequest(http.MethodPost, "http://local-private/identity", nil)
++		must(err)
++		req.Header.Set("Authorization", "Bearer "+login.AccessToken)
++		res, err := client.Do(req)
++		must(err)
++		defer res.Body.Close()
++		if res.StatusCode != status {
++			t.Fatalf("identity: got %d, want %d", res.StatusCode, status)
++		}
++		if status == 200 {
++			got := map[string]any{}
++			must(json.NewDecoder(res.Body).Decode(&got))
++			if len(got) != 3 || got["device_id"] != "123456789" || got["device_uuid"] != "mock-controller" ||
++				got["user_id"] != float64(user.Id) {
++				t.Fatal("unexpected identity response")
++			}
++		}
++	}
++	check(401)
++	now := time.Now().UnixMilli()
++	hash := sha256.Sum256([]byte(fmt.Sprintf("ios-viewer-v1\x00%d\x00123456789\x00mock-controller", user.Id)))
++	pin := fmt.Sprintf(`{"version":1,"binding":"%x","anchor":%d,"login":%d,"issued_ms":%d,"until_ms":%d}`,
++		hash, history.Id, latest.Id, now, now+90000)
++	p := filepath.Join(pins, "ios.json")
++	must(os.WriteFile(p, []byte(pin), 0600))
++	check(200)
++	must(os.Remove(p))
++	check(401)
++	must(os.WriteFile(p, []byte(pin), 0600))
++	must(service.AllService.UserService.Logout(&user, login.AccessToken))
++	check(401)
++	var count int64
++	must(db.Model(&model.Peer{}).Count(&count).Error)
++	if count != 0 {
++		t.Fatal("created a managed peer")
++	}
++	public := httptest.NewRecorder()
++	router.ServeHTTP(public, httptest.NewRequest(http.MethodPost, "/identity", nil))
++	if public.Code != http.StatusNotFound {
++		t.Fatal("identity exposed to application router")
++	}
++}
+--- /dev/null
++++ b/service/ios_pin_linux.go
+@@ -0,0 +1,63 @@
++package service
++
++import (
++	"io"
++	"os"
++	"path/filepath"
++	"syscall"
++)
++
++// At service startup insist that the API cannot write its own enrollment.
++// The operator sees the same directory through a separate read-write mount.
++func ValidIOSViewerMount() bool {
++	dir := os.Getenv("P2P_IOS_VIEWER_DIR")
++	if dir == "" {
++		return true
++	}
++	resolved, err := filepath.EvalSymlinks(dir)
++	if iosViewerDir() == "" || !filepath.IsAbs(dir) || err != nil || resolved != dir || dir == "/" {
++		return false
++	}
++	var fs syscall.Statfs_t
++	var d syscall.Stat_t
++	const readOnly = 1 // Linux ST_RDONLY
++	return syscall.Lstat(dir, &d) == nil && d.Mode&syscall.S_IFMT == syscall.S_IFDIR &&
++		d.Mode&07777 == 0700 && int(d.Uid) == os.Geteuid() &&
++		syscall.Statfs(dir, &fs) == nil && fs.Flags&readOnly != 0
++}
++
++// Linux/CoreELEC only. The viewer directory must be provided by the
++// operator as a private read-only bind, separate from API-writable data.
++func privateViewerFile(dir string) []byte {
++	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
++		return nil
++	}
++	resolved, err := filepath.EvalSymlinks(dir)
++	if err != nil || resolved != dir {
++		return nil
++	}
++	fd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
++	if err != nil {
++		return nil
++	}
++	defer syscall.Close(fd)
++	var d, m syscall.Stat_t
++	if syscall.Fstat(fd, &d) != nil || int(d.Uid) != os.Geteuid() || d.Mode&07777 != 0700 {
++		return nil
++	}
++	f, err := syscall.Openat(fd, "ios.json", syscall.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
++	if err != nil {
++		return nil
++	}
++	in := os.NewFile(uintptr(f), "ios.json")
++	defer in.Close()
++	if syscall.Fstat(f, &m) != nil || m.Mode&syscall.S_IFMT != syscall.S_IFREG ||
++		m.Mode&07777 != 0600 || m.Uid != d.Uid || m.Nlink != 1 || m.Size <= 0 || m.Size > 1024 {
++		return nil
++	}
++	b, err := io.ReadAll(io.LimitReader(in, 1025))
++	if err != nil || int64(len(b)) != m.Size {
++		return nil
++	}
++	return b
++}
+--- /dev/null
++++ b/service/ios_pin_other.go
+@@ -0,0 +1,9 @@
++//go:build !linux
++
++package service
++
++import "os"
++
++func ValidIOSViewerMount() bool { return os.Getenv("P2P_IOS_VIEWER_DIR") == "" }
++
++func privateViewerFile(string) []byte { return nil }
+--- /dev/null
++++ b/service/ios_viewer.go
+@@ -0,0 +1,124 @@
++package service
++
++import (
++	"bytes"
++	"crypto/sha256"
++	"encoding/json"
++	"fmt"
++	"os"
++	"strings"
++	"time"
++
++	"github.com/lejianwen/rustdesk-api/v2/model"
++	"gorm.io/gorm"
++)
++
++// The read-only operator pin is a positive enrollment for a viewer, NOT
++// an authorization to control a desktop, an IP assertion or a login token.
++// The hbbs grant separately pins viewer, target, addresses and transport.
++type iosPin struct {
++	Version int    `json:"version"`
++	Binding string `json:"binding"`
++	Anchor  uint   `json:"anchor"`
++	Login   uint   `json:"login"`
++	Issued  int64  `json:"issued_ms"`
++	Until   int64  `json:"until_ms"`
++}
++
++func iosViewerDir() string {
++	if os.Getenv("P2P_IDENTITY_SOCKET") == "" {
++		return ""
++	}
++	return os.Getenv("P2P_IOS_VIEWER_DIR")
++}
++
++func isIOSLogin(l *model.LoginLog) bool {
++	return l != nil && l.UserId != 0 && l.DeviceId != "" && l.Uuid != "" &&
++		l.Type == model.LoginLogTypeAccount && l.Client == "client" &&
++		strings.EqualFold(l.Platform, "ios") && l.IsDeleted == model.IsDeletedNo
++}
++
++func viewerDigest(i P2PDeviceIdentity) string {
++	raw := fmt.Sprintf("ios-viewer-v1\x00%d\x00%s\x00%s", i.UserID, i.DeviceID, i.DeviceUUID)
++	return fmt.Sprintf("%x", sha256.Sum256([]byte(raw)))
++}
++
++func readIOSPin(dir string, i P2PDeviceIdentity, now time.Time) (iosPin, bool) {
++	var p iosPin
++	if dir == "" || strings.ContainsRune(i.DeviceID, 0) || strings.ContainsRune(i.DeviceUUID, 0) {
++		return p, false
++	}
++	data := privateViewerFile(dir)
++	if json.Unmarshal(data, &p) != nil {
++		return p, false
++	}
++	canonical, err := json.Marshal(p)
++	// Fixed encoding rejects duplicate, unknown and case-aliased fields.
++	if err != nil || !bytes.Equal(canonical, bytes.TrimSpace(data)) ||
++		p.Version != 1 || p.Anchor == 0 || p.Login <= p.Anchor ||
++		p.Issued <= 0 || p.Issued > now.UnixMilli() || p.Until <= now.UnixMilli() ||
++		p.Until-p.Issued > 300000 || p.Binding != viewerDigest(i) {
++		return p, false
++	}
++	return p, true
++}
++
++func validIOSViewer(tx *gorm.DB, dir string, i P2PDeviceIdentity, token string, now time.Time) bool {
++	return viewerCheck(tx, dir, i, token, now) == "ok"
++}
++
++// Coarse, value-free failure categories for local regression tests. The
++// private caller only receives the ordinary uniform denial response.
++func viewerCheck(tx *gorm.DB, dir string, i P2PDeviceIdentity, token string, now time.Time) string {
++	p, ok := readIOSPin(dir, i, now)
++	if !ok || !hasStrongOpaqueFormat(token) {
++		return "pin"
++	}
++	var count int64
++	// An ID-only or UUID-only collision is not a missing desktop.
++	if tx.Model(&model.Peer{}).Where("id = ? OR uuid = ?", i.DeviceID, i.DeviceUUID).
++		Count(&count).Error != nil || count != 0 {
++		return "inventory"
++	}
++	if tx.Model(&model.UserToken{}).Where("(device_id = ? OR device_uuid = ?) AND expired_at > ?",
++		i.DeviceID, i.DeviceUUID, now.Unix()).Count(&count).Error != nil || count != 1 {
++		return "binding"
++	}
++	var current struct {
++		ID        uint
++		CreatedAt time.Time
++	}
++	if tx.Model(&model.UserToken{}).Select("id, created_at").
++		Where("token = ? AND user_id = ? AND device_id = ? AND device_uuid = ? AND expired_at > ?",
++			token, i.UserID, i.DeviceID, i.DeviceUUID, now.Unix()).Take(&current).Error != nil ||
++		current.ID == 0 || current.CreatedAt.IsZero() || current.CreatedAt.UnixMilli() > p.Issued {
++		return "current"
++	}
++	// Require both the operator-confirmed historical account login and
++	// the latest new interactive login of exactly the same client.
++	var logs []model.LoginLog
++	if tx.Select("id,user_id,device_id,uuid,platform,client,type,is_deleted,user_token_id,created_at").
++		Where("id IN ?", []uint{p.Anchor, p.Login}).Order("id").Find(&logs).Error != nil || len(logs) != 2 {
++		return "log"
++	}
++	for _, l := range logs {
++		if !isIOSLogin(&l) || l.UserId != i.UserID || l.DeviceId != i.DeviceID || l.Uuid != i.DeviceUUID {
++			return "login details"
++		}
++	}
++	before, latest := time.Time(logs[0].CreatedAt), time.Time(logs[1].CreatedAt)
++	if logs[1].UserTokenId != current.ID || before.IsZero() || !before.Before(current.CreatedAt) ||
++		latest.Before(current.CreatedAt) || latest.Sub(current.CreatedAt) > 5*time.Second ||
++		latest.UnixMilli() > p.Issued {
++		return "login link"
++	}
++	if tx.Model(&model.LoginLog{}).Where("(device_id = ? OR uuid = ?) AND id > ?",
++		i.DeviceID, i.DeviceUUID, p.Login).Count(&count).Error != nil || count != 0 {
++		return "superseded"
++	}
++	again, ok := readIOSPin(dir, i, time.Now())
++	if !ok || again != p {
++		return "changed"
++	}
++	return "ok"
++}
+--- /dev/null
++++ b/service/ios_viewer_test.go
+@@ -0,0 +1,272 @@
++//go:build linux
++
++package service
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++
++	"github.com/lejianwen/rustdesk-api/v2/config"
++	appjwt "github.com/lejianwen/rustdesk-api/v2/lib/jwt"
++	"github.com/lejianwen/rustdesk-api/v2/model"
++	"github.com/lejianwen/rustdesk-api/v2/model/custom_types"
++)
++
++type iosFixture struct {
++	f     p2pIdentityFixture
++	dir   string
++	login model.LoginLog
++	pin   iosPin
++}
++
++func viewerFixture(t *testing.T) iosFixture {
++	t.Helper()
++	dir := t.TempDir()
++	if err := os.Chmod(dir, 0700); err != nil {
++		t.Fatal(err)
++	}
++	t.Setenv("P2P_IDENTITY_SOCKET", filepath.Join(dir, "test.sock"))
++	t.Setenv("P2P_IOS_VIEWER_DIR", dir)
++	f := newP2PIdentityFixture(t)
++	if err := f.db.AutoMigrate(&model.LoginLog{}); err != nil {
++		t.Fatal(err)
++	}
++	db, cfg, jwt, services := DB, Config, Jwt, AllService
++	t.Cleanup(func() { DB, Config, Jwt, AllService = db, cfg, jwt, services })
++	DB, Config, Jwt, AllService = f.db, &config.Config{}, appjwt.NewJwt("", time.Hour), &Service{}
++	// The ordinary opaque login uses App.TokenExpire, not the JWT lifetime.
++	Config.App.TokenExpire = time.Hour
++	l := model.LoginLog{UserId: f.user, DeviceId: "123456789", Uuid: "synthetic-viewer", Platform: "iOS", Type: "account", Client: "client"}
++	anchor := l
++	anchor.CreatedAt = custom_types.AutoTime(time.Now().Add(-time.Hour))
++	if err := DB.Create(&anchor).Error; err != nil {
++		t.Fatal(err)
++	}
++	token := (&UserService{}).Login(&model.User{IdModel: model.IdModel{Id: f.user}}, &l)
++	if token == nil || token.Id == f.user || l.UserTokenId != token.Id {
++		t.Fatal("wrong login row link")
++	}
++	f.token, f.key, f.now = token.Token, nil, time.Now()
++	p := iosPin{Version: 1, Binding: viewerDigest(P2PDeviceIdentity{f.user, l.DeviceId, l.Uuid}),
++		Anchor: anchor.Id, Login: l.Id, Issued: f.now.UnixMilli(), Until: f.now.Add(time.Minute).UnixMilli()}
++	x := iosFixture{f, dir, l, p}
++	x.write(t)
++	return x
++}
++
++func (x iosFixture) write(t *testing.T) {
++	t.Helper()
++	raw, err := json.Marshal(x.pin)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(filepath.Join(x.dir, "ios.json"), raw, 0600); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func (x iosFixture) check(t *testing.T, allowed bool) {
++	t.Helper()
++	i, err := resolveP2PIdentity(context.Background(), x.f.db, nil, x.f.token, time.Now(), x.dir)
++	if allowed {
++		if err != nil || i != (P2PDeviceIdentity{x.f.user, x.login.DeviceId, x.login.Uuid}) {
++			why := viewerCheck(DB, x.dir, P2PDeviceIdentity{x.f.user, x.login.DeviceId, x.login.Uuid}, x.f.token, time.Now())
++			t.Fatalf("approved viewer missing: check=%s", why)
++		}
++	} else if !errors.Is(err, ErrP2PIdentityDenied) || i != (P2PDeviceIdentity{}) {
++		t.Fatal("expected denial")
++	}
++}
++
++func TestIOSViewerRequiresIndependentPin(t *testing.T) {
++	x := viewerFixture(t)
++	requireP2PDenied(t, x.f) // existing resolver remains restricted to managed targets
++	x.check(t, true)
++	if err := os.Remove(filepath.Join(x.dir, "ios.json")); err != nil {
++		t.Fatal(err)
++	}
++	x.check(t, false)
++	var count int64
++	if DB.Model(&model.Peer{}).Where("id = ? OR uuid = ?", x.login.DeviceId, x.login.Uuid).
++		Count(&count).Error != nil || count != 0 {
++		t.Fatal("unexpected managed target")
++	}
++}
++
++func TestIOSViewerRejectsChangedOrUnsafePin(t *testing.T) {
++	for _, name := range []string{"expired", "future", "too-long", "anchor", "login", "digest", "unknown", "duplicate", "link", "symlink", "file-mode", "dir-mode", "absent"} {
++		t.Run(name, func(t *testing.T) {
++			x := viewerFixture(t)
++			p := filepath.Join(x.dir, "ios.json")
++			must := func(e error) {
++				if e != nil {
++					t.Fatal(e)
++				}
++			}
++			switch name {
++			case "expired":
++				x.pin.Issued -= 120000
++				x.pin.Until -= 120000
++				x.write(t)
++			case "future":
++				x.pin.Issued += 10000
++				x.write(t)
++			case "too-long":
++				x.pin.Until = x.pin.Issued + 300001
++				x.write(t)
++			case "anchor":
++				x.pin.Anchor = x.pin.Login
++				x.write(t)
++			case "login":
++				x.pin.Login++
++				x.write(t)
++			case "digest":
++				x.pin.Binding = "different"
++				x.write(t)
++			case "unknown", "duplicate":
++				raw, e := os.ReadFile(p)
++				must(e)
++				extra := `,"version":1}`
++				if name == "unknown" {
++					extra = `,"extra":1}`
++				}
++				must(os.WriteFile(p, append(raw[:len(raw)-1], extra...), 0600))
++			case "link":
++				must(os.Link(p, p+".extra"))
++			case "symlink":
++				must(os.Rename(p, p+".orig"))
++				must(os.Symlink(p+".orig", p))
++			case "file-mode":
++				must(os.Chmod(p, 0640))
++			case "dir-mode":
++				must(os.Chmod(x.dir, 0750))
++			case "absent":
++				x.dir = ""
++			}
++			x.check(t, false)
++		})
++	}
++}
++
++func TestIOSViewerRejectsAmbiguityAndRevocation(t *testing.T) {
++	for _, name := range []string{"id-collision", "uuid-collision", "reassigned", "inactive", "wrong-platform", "web", "wrong-account",
++		"missing-history", "deleted", "legacy", "revoked", "expired", "wrong-row", "another-login", "another-binding", "missing-log"} {
++		t.Run(name, func(t *testing.T) {
++			x := viewerFixture(t)
++			x.check(t, true)
++			must := func(e error) {
++				if e != nil {
++					t.Fatal(e)
++				}
++			}
++			l := DB.Model(&model.LoginLog{}).Where("id=?", x.pin.Login)
++			a := DB.Model(&model.LoginLog{}).Where("id=?", x.pin.Anchor)
++			token := DB.Model(&model.UserToken{}).Where("id=?", x.login.UserTokenId)
++			switch name {
++			case "id-collision":
++				must(DB.Create(&model.Peer{Id: x.login.DeviceId, Uuid: "other", UserId: x.f.user}).Error)
++			case "uuid-collision":
++				must(DB.Create(&model.Peer{Id: "other", Uuid: x.login.Uuid, UserId: x.f.user}).Error)
++			case "reassigned":
++				must(DB.Create(&model.Peer{Id: x.login.DeviceId, Uuid: x.login.Uuid, UserId: x.f.user + 1}).Error)
++			case "inactive":
++				must(DB.Model(&model.User{}).Where("id=?", x.f.user).Update("status", 2).Error)
++			case "wrong-platform":
++				must(l.Update("platform", "macOS").Error)
++			case "web":
++				must(l.Update("client", "webclient").Error)
++			case "wrong-account":
++				must(a.Update("user_id", x.f.user+1).Error)
++			case "missing-history":
++				must(a.Delete(&model.LoginLog{}).Error)
++			case "deleted":
++				must(l.Update("is_deleted", 1).Error)
++			case "legacy":
++				x.f.token = "test-legacy"
++				must(token.Update("token", x.f.token).Error)
++			case "revoked":
++				must(token.Delete(&model.UserToken{}).Error)
++			case "expired":
++				must(token.Update("expired_at", time.Now().Unix()-1).Error)
++			case "wrong-row":
++				must(l.Update("user_token_id", x.f.user).Error)
++			case "another-login":
++				must(DB.Create(&model.LoginLog{DeviceId: x.login.DeviceId, Uuid: x.login.Uuid}).Error)
++			case "another-binding":
++				must(DB.Create(&model.UserToken{UserId: x.f.user + 1, DeviceId: x.login.DeviceId, DeviceUuid: "another", ExpiredAt: time.Now().Unix() + 3600}).Error)
++			case "missing-log":
++				must(l.Delete(&model.LoginLog{}).Error)
++			}
++			x.check(t, false)
++		})
++	}
++}
++
++func TestIOSViewerLoginAtomicNoTargetReassignment(t *testing.T) {
++	x := viewerFixture(t)
++	l := x.login
++	l.Id = 0
++	l.Uuid = "synthetic-uuid"
++	l.UserId = x.f.user + 1
++	u := &model.User{IdModel: model.IdModel{Id: l.UserId}}
++	if (&UserService{}).Login(u, &l) == nil {
++		t.Fatal("login")
++	}
++	var p model.Peer
++	if DB.First(&p).Error != nil || p.UserId != x.f.user {
++		t.Fatal("changed a managed target")
++	}
++	if err := DB.Migrator().DropTable(&model.LoginLog{}); err != nil {
++		t.Fatal(err)
++	}
++	var before, after int64
++	DB.Model(&model.UserToken{}).Count(&before)
++	l.Id = 0
++	if (&UserService{}).Login(u, &l) != nil {
++		t.Fatal("login should roll back")
++	}
++	DB.Model(&model.UserToken{}).Count(&after)
++	if before != after {
++		t.Fatal("orphan binding")
++	}
++}
++
++func TestIOSViewerLogoutDoesNotUnbindManagedPeer(t *testing.T) {
++	x := viewerFixture(t)
++	if err := DB.Create(&model.Peer{Id: "desktop", Uuid: x.login.Uuid, UserId: x.f.user}).Error; err != nil {
++		t.Fatal(err)
++	}
++	x.check(t, false)
++	if err := (&UserService{}).Logout(&model.User{IdModel: model.IdModel{Id: x.f.user}}, x.f.token); err != nil {
++		t.Fatal(err)
++	}
++	var p model.Peer
++	if DB.Where("id=?", "desktop").First(&p).Error != nil || p.UserId != x.f.user {
++		t.Fatal("viewer logout changed owner")
++	}
++	var count int64
++	if DB.Model(&model.UserToken{}).Where("id=?", x.login.UserTokenId).Count(&count).Error != nil || count != 0 {
++		t.Fatal("logout left an active viewer login")
++	}
++}
++
++func TestIOSViewerOptInRequiresSeparateReadOnlyMount(t *testing.T) {
++	x := viewerFixture(t)
++	if ValidIOSViewerMount() {
++		t.Fatal("accepted writable viewer directory")
++	}
++	t.Setenv("P2P_IOS_VIEWER_DIR", "")
++	if !ValidIOSViewerMount() {
++		t.Fatal("legacy service must not require a viewer mount")
++	}
++	t.Setenv("P2P_IOS_VIEWER_DIR", x.dir)
++	t.Setenv("P2P_IDENTITY_SOCKET", "")
++	if ValidIOSViewerMount() || iosViewerDir() != "" {
++		t.Fatal("no private socket")
++	}
++}
+--- a/service/p2p_identity.go
++++ b/service/p2p_identity.go
+@@ -1,14 +1,14 @@
+ package service
+ 
+ import (
+-    "context"
+-    "errors"
+-    "time"
++	"context"
++	"errors"
++	"time"
+ 
+-    jwtv5 "github.com/golang-jwt/jwt/v5"
+-    appjwt "github.com/lejianwen/rustdesk-api/v2/lib/jwt"
+-    "github.com/lejianwen/rustdesk-api/v2/model"
+-    "gorm.io/gorm"
++	jwtv5 "github.com/golang-jwt/jwt/v5"
++	appjwt "github.com/lejianwen/rustdesk-api/v2/lib/jwt"
++	"github.com/lejianwen/rustdesk-api/v2/model"
++	"gorm.io/gorm"
+ )
+ 
+ // This resolver is deliberately in-process only. It is suitable for an
+@@ -17,9 +17,9 @@
+ var ErrP2PIdentityDenied = errors.New("device identity unavailable")
+ 
+ type P2PDeviceIdentity struct {
+-    UserID     uint
+-    DeviceID   string
+-    DeviceUUID string
++	UserID     uint
++	DeviceID   string
++	DeviceUUID string
+ }
+ 
+ // ResolveP2PDeviceIdentity uses the stock client's existing signed or newly issued opaque login
+@@ -28,73 +28,91 @@
+ // unregistered, or reassigned identities. It does not prove endpoint or
+ // recipient consent, and must not be used as such.
+ func ResolveP2PDeviceIdentity(
+-    ctx context.Context, db *gorm.DB, signingKey []byte, token string, now time.Time,
++	ctx context.Context, db *gorm.DB, signingKey []byte, token string, now time.Time,
+ ) (P2PDeviceIdentity, error) {
+-    var identity P2PDeviceIdentity
+-    if db == nil || token == "" || len(token) > 4096 {
+-        return identity, ErrP2PIdentityDenied
+-    }
++	// The existing resolver always requires a managed peer. Only the private
++	// Unix socket handler may supply a separately enrolled controller.
++	return resolveP2PIdentity(ctx, db, signingKey, token, now, "")
++}
+ 
+-    var signedAccount uint
+-    if len(signingKey) > 0 {
+-        claims := &appjwt.UserClaims{}
+-        parsed, err := jwtv5.ParseWithClaims(token, claims, func(_ *jwtv5.Token) (interface{}, error) {
+-            return signingKey, nil
+-        }, jwtv5.WithValidMethods([]string{"HS256"}),
+-           jwtv5.WithExpirationRequired(),
+-           jwtv5.WithTimeFunc(func() time.Time { return now }))
+-        if err != nil || parsed == nil || !parsed.Valid || claims.UserId == 0 {
+-            return identity, ErrP2PIdentityDenied
+-        }
+-        signedAccount = claims.UserId
+-    } else if !hasStrongOpaqueFormat(token) {
+-        // Legacy opaque tokens keep their existing login/relay behavior.
+-        // Only the newer high-entropy format can opt into this resolver.
+-        return identity, ErrP2PIdentityDenied
+-    }
++func resolveP2PIdentity(
++	ctx context.Context, db *gorm.DB, signingKey []byte, token string, now time.Time, viewerDir string,
++) (P2PDeviceIdentity, error) {
++	var identity P2PDeviceIdentity
++	if db == nil || token == "" || len(token) > 4096 {
++		return identity, ErrP2PIdentityDenied
++	}
+ 
+-    type binding struct {
+-        UserId     uint   `gorm:"column:user_id"`
+-        DeviceId   string `gorm:"column:device_id"`
+-        DeviceUuid string `gorm:"column:device_uuid"`
+-    }
++	var signedAccount uint
++	if len(signingKey) > 0 {
++		claims := &appjwt.UserClaims{}
++		parsed, err := jwtv5.ParseWithClaims(token, claims, func(_ *jwtv5.Token) (interface{}, error) {
++			return signingKey, nil
++		}, jwtv5.WithValidMethods([]string{"HS256"}),
++			jwtv5.WithExpirationRequired(),
++			jwtv5.WithTimeFunc(func() time.Time { return now }))
++		if err != nil || parsed == nil || !parsed.Valid || claims.UserId == 0 {
++			return identity, ErrP2PIdentityDenied
++		}
++		signedAccount = claims.UserId
++	} else if !hasStrongOpaqueFormat(token) {
++		// Legacy opaque tokens keep their existing login/relay behavior.
++		// Only the newer high-entropy format can opt into this resolver.
++		return identity, ErrP2PIdentityDenied
++	}
+ 
+-    err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+-        var matches []binding
+-        result := tx.Model(&model.UserToken{}).
+-            Distinct("user_id", "device_id", "device_uuid").
+-            Where("token = ? AND expired_at > ?", token, now.Unix()).
+-            Limit(2).Find(&matches)
+-        if result.Error != nil || len(matches) != 1 {
+-            return ErrP2PIdentityDenied
+-        }
+-        b := matches[0]
+-        if b.UserId == 0 || (signedAccount != 0 && b.UserId != signedAccount) || b.DeviceId == "" || b.DeviceUuid == "" {
+-            return ErrP2PIdentityDenied
+-        }
++	type binding struct {
++		UserId     uint   `gorm:"column:user_id"`
++		DeviceId   string `gorm:"column:device_id"`
++		DeviceUuid string `gorm:"column:device_uuid"`
++	}
+ 
+-        var enabled int64
+-        if err := tx.Model(&model.User{}).
+-            Where("id = ? AND status = ?", b.UserId, model.COMMON_STATUS_ENABLE).
+-            Count(&enabled).Error; err != nil || enabled != 1 {
+-            return ErrP2PIdentityDenied
+-        }
++	err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
++		var matches []binding
++		result := tx.Model(&model.UserToken{}).
++			Distinct("user_id", "device_id", "device_uuid").
++			Where("token = ? AND expired_at > ?", token, now.Unix()).
++			Limit(2).Find(&matches)
++		if result.Error != nil || len(matches) != 1 {
++			return ErrP2PIdentityDenied
++		}
++		b := matches[0]
++		if b.UserId == 0 || (signedAccount != 0 && b.UserId != signedAccount) || b.DeviceId == "" || b.DeviceUuid == "" {
++			return ErrP2PIdentityDenied
++		}
+ 
+-        var devices []struct {
+-            UserId uint
+-        }
+-        result = tx.Model(&model.Peer{}).Select("user_id").
+-            Where("id = ? AND uuid = ?", b.DeviceId, b.DeviceUuid).
+-            Limit(2).Find(&devices)
+-        if result.Error != nil || len(devices) != 1 || devices[0].UserId != b.UserId {
+-            return ErrP2PIdentityDenied
+-        }
++		var enabled int64
++		if err := tx.Model(&model.User{}).
++			Where("id = ? AND status = ?", b.UserId, model.COMMON_STATUS_ENABLE).
++			Count(&enabled).Error; err != nil || enabled != 1 {
++			return ErrP2PIdentityDenied
++		}
+ 
+-        identity = P2PDeviceIdentity{UserID: b.UserId, DeviceID: b.DeviceId, DeviceUUID: b.DeviceUuid}
+-        return nil
+-    })
+-    if err != nil {
+-        return P2PDeviceIdentity{}, ErrP2PIdentityDenied
+-    }
+-    return identity, nil
++		var devices []struct {
++			UserId uint
++		}
++		result = tx.Model(&model.Peer{}).Select("user_id").
++			Where("id = ? AND uuid = ?", b.DeviceId, b.DeviceUuid).
++			Limit(2).Find(&devices)
++		if result.Error != nil || len(devices) > 1 {
++			return ErrP2PIdentityDenied
++		}
++		identity = P2PDeviceIdentity{UserID: b.UserId, DeviceID: b.DeviceId, DeviceUUID: b.DeviceUuid}
++		if len(devices) == 1 {
++			if devices[0].UserId != b.UserId {
++				return ErrP2PIdentityDenied
++			}
++			return nil
++		}
++		// A viewer-only identity is not a new target. Never use this route
++		// for a JWT deployment or a legacy opaque login.
++		if len(signingKey) != 0 || !validIOSViewer(tx, viewerDir, identity, token, now) {
++			return ErrP2PIdentityDenied
++		}
++		return nil
++	})
++	if err != nil {
++		return P2PDeviceIdentity{}, ErrP2PIdentityDenied
++	}
++	return identity, nil
+ }
+--- a/service/p2p_identity_socket.go
++++ b/service/p2p_identity_socket.go
+@@ -1,23 +1,23 @@
+ package service
+ 
+ import (
+-    "context"
+-    "encoding/json"
+-    "errors"
+-    "net"
+-    "net/http"
+-    "os"
+-    "path/filepath"
+-    "strings"
+-    "time"
++	"context"
++	"encoding/json"
++	"errors"
++	"net"
++	"net/http"
++	"os"
++	"path/filepath"
++	"strings"
++	"time"
+ 
+-    "gorm.io/gorm"
++	"gorm.io/gorm"
+ )
+ 
+ type localP2PIdentityResponse struct {
+-    UserID     uint   `json:"user_id"`
+-    DeviceID   string `json:"device_id"`
+-    DeviceUUID string `json:"device_uuid"`
++	UserID     uint   `json:"user_id"`
++	DeviceID   string `json:"device_id"`
++	DeviceUUID string `json:"device_uuid"`
+ }
+ 
+ // Separate private adapter. Never mount this handler on the public API router.
+@@ -25,71 +25,84 @@
+ // boundary. An identity response does not authorize a remote session or
+ // establish ownership of a proposed endpoint.
+ func localP2PIdentityHandler(db *gorm.DB, key []byte) http.Handler {
+-    return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+-        w.Header().Set("Cache-Control","no-store")
+-        if r.URL.Path!="/identity" || r.Method!=http.MethodPost {
+-            w.WriteHeader(http.StatusNotFound)
+-            return
+-        }
+-        // No remote forwarding or request body is supported.
+-        if r.ContentLength!=0 {
+-            w.WriteHeader(http.StatusBadRequest)
+-            return
+-        }
+-        h:=r.Header.Get("Authorization")
+-        if !strings.HasPrefix(h,"Bearer ") {
+-            w.WriteHeader(http.StatusUnauthorized)
+-            return
+-        }
+-        identity,err:=ResolveP2PDeviceIdentity(r.Context(),db,key,strings.TrimPrefix(h,"Bearer "),time.Now())
+-        if err!=nil {
+-            w.WriteHeader(http.StatusUnauthorized)
+-            return
+-        }
+-        w.Header().Set("Content-Type","application/json")
+-        _=json.NewEncoder(w).Encode(localP2PIdentityResponse{
+-            UserID:identity.UserID, DeviceID:identity.DeviceID, DeviceUUID:identity.DeviceUUID,
+-        })
+-    })
++	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.Header().Set("Cache-Control", "no-store")
++		if r.URL.Path != "/identity" || r.Method != http.MethodPost {
++			w.WriteHeader(http.StatusNotFound)
++			return
++		}
++		// No remote forwarding or request body is supported.
++		if r.ContentLength != 0 {
++			w.WriteHeader(http.StatusBadRequest)
++			return
++		}
++		h := r.Header.Get("Authorization")
++		if !strings.HasPrefix(h, "Bearer ") {
++			w.WriteHeader(http.StatusUnauthorized)
++			return
++		}
++		identity, err := resolveP2PIdentity(r.Context(), db, key, strings.TrimPrefix(h, "Bearer "), time.Now(), iosViewerDir())
++		if err != nil {
++			w.WriteHeader(http.StatusUnauthorized)
++			return
++		}
++		w.Header().Set("Content-Type", "application/json")
++		_ = json.NewEncoder(w).Encode(localP2PIdentityResponse{
++			UserID: identity.UserID, DeviceID: identity.DeviceID, DeviceUUID: identity.DeviceUUID,
++		})
++	})
+ }
+ 
+ type LocalP2PIdentityServer struct {
+-    listener *net.UnixListener
+-    server *http.Server
++	listener *net.UnixListener
++	server   *http.Server
+ }
+ 
+ // Start a local-only socket in an existing private directory owned and managed
+ // by the service operator. The socket is never exposed over TCP, and the method
+ // is not invoked by the default management API startup. An existing socket,
+ // symlink, file, or non-private directory is refused instead of replaced.
+-func NewLocalP2PIdentityServer(path string,db *gorm.DB,key []byte)(*LocalP2PIdentityServer,error){
+-    if db==nil || !filepath.IsAbs(path) {return nil,errors.New("private absolute socket path required")}
+-    dir:=filepath.Dir(path)
+-    resolved,err:=filepath.EvalSymlinks(dir)
+-    if err!=nil || resolved!=dir {return nil,errors.New("private socket directory required")}
+-    info,err:=os.Stat(dir)
+-    if err!=nil || !info.IsDir() || info.Mode().Perm()&0077!=0{
+-        return nil,errors.New("private socket directory required")
+-    }
+-    if _,err:=os.Lstat(path);!os.IsNotExist(err){return nil,errors.New("socket path must not exist")}
+-    listener,err:=net.ListenUnix("unix",&net.UnixAddr{Name:path,Net:"unix"})
+-    if err!=nil{return nil,err}
+-    if err:=os.Chmod(path,0600);err!=nil{listener.Close();return nil,err}
+-    listener.SetUnlinkOnClose(true)
+-    keyCopy:=append([]byte(nil),key...)
+-    return &LocalP2PIdentityServer{listener:listener,server:&http.Server{
+-        Handler:localP2PIdentityHandler(db,keyCopy),
+-        ReadHeaderTimeout:3*time.Second, ReadTimeout:5*time.Second,
+-        WriteTimeout:5*time.Second, IdleTimeout:5*time.Second,MaxHeaderBytes:8192,
+-    }},nil
++func NewLocalP2PIdentityServer(path string, db *gorm.DB, key []byte) (*LocalP2PIdentityServer, error) {
++	if db == nil || !filepath.IsAbs(path) {
++		return nil, errors.New("private absolute socket path required")
++	}
++	dir := filepath.Dir(path)
++	resolved, err := filepath.EvalSymlinks(dir)
++	if err != nil || resolved != dir {
++		return nil, errors.New("private socket directory required")
++	}
++	info, err := os.Stat(dir)
++	if err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
++		return nil, errors.New("private socket directory required")
++	}
++	if _, err := os.Lstat(path); !os.IsNotExist(err) {
++		return nil, errors.New("socket path must not exist")
++	}
++	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
++	if err != nil {
++		return nil, err
++	}
++	if err := os.Chmod(path, 0600); err != nil {
++		listener.Close()
++		return nil, err
++	}
++	listener.SetUnlinkOnClose(true)
++	keyCopy := append([]byte(nil), key...)
++	return &LocalP2PIdentityServer{listener: listener, server: &http.Server{
++		Handler:           localP2PIdentityHandler(db, keyCopy),
++		ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 5 * time.Second,
++		WriteTimeout: 5 * time.Second, IdleTimeout: 5 * time.Second, MaxHeaderBytes: 8192,
++	}}, nil
+ }
+ 
+-func (s *LocalP2PIdentityServer) Serve() error{
+-    err:=s.server.Serve(s.listener)
+-    if errors.Is(err,http.ErrServerClosed){return nil}
+-    return err
++func (s *LocalP2PIdentityServer) Serve() error {
++	err := s.server.Serve(s.listener)
++	if errors.Is(err, http.ErrServerClosed) {
++		return nil
++	}
++	return err
+ }
+ 
+-func (s *LocalP2PIdentityServer) Shutdown(ctx context.Context)error{
+-    return s.server.Shutdown(ctx)
++func (s *LocalP2PIdentityServer) Shutdown(ctx context.Context) error {
++	return s.server.Shutdown(ctx)
+ }
+--- a/service/user.go
++++ b/service/user.go
+@@ -87,24 +87,28 @@
+ 
+ // GenerateToken 生成token
+ func (us *UserService) GenerateToken(u *model.User) string {
+-    if Jwt == nil || u == nil || u.Id == 0 {
+-        return ""
+-    }
+-    if len(Jwt.Key) > 0 {
+-        return Jwt.GenerateToken(u.Id)
+-    }
+-    token, err := newOpaqueAccessToken()
+-    if err != nil {
+-        return ""
+-    }
+-    return token
++	if Jwt == nil || u == nil || u.Id == 0 {
++		return ""
++	}
++	if len(Jwt.Key) > 0 {
++		return Jwt.GenerateToken(u.Id)
++	}
++	token, err := newOpaqueAccessToken()
++	if err != nil {
++		return ""
++	}
++	return token
+ }
+ 
+ // Login 登录
+ func (us *UserService) Login(u *model.User, llog *model.LoginLog) *model.UserToken {
+-    if DB == nil || llog == nil { return nil }
++	if DB == nil || llog == nil {
++		return nil
++	}
+ 	token := us.GenerateToken(u)
+-    if token == "" { return nil }
++	if token == "" {
++		return nil
++	}
+ 	ut := &model.UserToken{
+ 		UserId:     u.Id,
+ 		Token:      token,
+@@ -112,7 +116,28 @@
+ 		DeviceId:   llog.DeviceId,
+ 		ExpiredAt:  us.UserTokenExpireTimestamp(),
+ 	}
+-    if err := DB.Create(ut).Error; err != nil { return nil }
++	if iosViewerDir() != "" && isIOSLogin(llog) && len(Jwt.Key) == 0 {
++		if llog.UserId != u.Id {
++			return nil
++		}
++		// Persist both halves or neither. The historic field contained
++		// the account ID, which does not identify a particular login.
++		// A controller-only login must not assign or modify a target.
++		err := DB.Transaction(func(tx *gorm.DB) error {
++			if err := tx.Create(ut).Error; err != nil {
++				return err
++			}
++			llog.UserTokenId = ut.Id
++			return tx.Create(llog).Error
++		})
++		if err != nil {
++			return nil
++		}
++		return ut
++	}
++	if err := DB.Create(ut).Error; err != nil {
++		return nil
++	}
+ 	llog.UserTokenId = ut.UserId
+ 	DB.Create(llog)
+ 	if llog.Uuid != "" {
+@@ -205,6 +230,19 @@
+ // Logout 退出登录 -> 删除token, 解绑uuid
+ func (us *UserService) Logout(u *model.User, token string) error {
+ 	uuid := us.GetUuidByToken(u, token)
++	if iosViewerDir() != "" && uuid != "" && Jwt != nil && len(Jwt.Key) == 0 {
++		// A controller never took ownership. Do not detach a desktop if
++		// an iOS login (including a pre-upgrade one) shares its UUID.
++		// A failed lookup must not interfere with revoking the login.
++		var viewers int64
++		err := DB.Table("login_logs AS l").
++			Joins("JOIN user_tokens t ON l.user_id=t.user_id AND l.device_id=t.device_id AND l.uuid=t.device_uuid").
++			Where("t.user_id=? AND t.token=? AND lower(l.platform)='ios' AND l.client='client' AND l.type='account'", u.Id, token).
++			Count(&viewers).Error
++		if err != nil || viewers != 0 {
++			uuid = ""
++		}
++	}
+ 	err := DB.Where("user_id = ? and token = ?", u.Id, token).Delete(&model.UserToken{}).Error
+ 	if err != nil {
+ 		return err
