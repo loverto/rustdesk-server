@@ -28,6 +28,10 @@ enum ChannelMode {
 #[derive(Deserialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Grant {
+    // Set by this process only after a private, per-offer rendezvous. A
+    // request.json left behind by a dead operator is never a file grant.
+    #[serde(skip)]
+    requested: bool,
     pub id: String,
     pub issued_ms: u64,
     pub until_ms: u64,
@@ -142,6 +146,13 @@ pub(super) struct Trust {
     started_ms: u64,
 }
 
+// The operator observes EOF on rejection or when the signaling exchange
+// ends. No client data, even an address or target ID, goes to this socket.
+pub(super) struct Receipt {
+    #[cfg(unix)]
+    _link: tokio::net::UnixStream,
+}
+
 impl Trust {
     pub fn new() -> Self {
         Self {
@@ -195,8 +206,71 @@ impl Trust {
             // A restart must not make an already-spent channel reusable.
             .filter(|g| g.valid(now_ms()) && (!g.channel_bound() || g.issued_ms > self.started_ms))
     }
+
+    fn requested(&self) -> Option<Grant> {
+        let mut g = self.file::<Grant>("request.json")?;
+        if !g.valid(now_ms()) || !g.channel_bound() || g.issued_ms <= self.started_ms {
+            return None;
+        }
+        g.requested = true;
+        Some(g)
+    }
+
+    pub fn active(&self, g: &Grant) -> bool {
+        let current = if g.requested { self.requested() } else { self.grant() };
+        current.as_ref() == Some(g)
+    }
+
+    // Never substitute an on-demand approval for a stale, malformed or
+    // mismatching manual approval. No listener is installed by the server.
+    pub async fn for_offer(&self, eligible: bool) -> Option<(Grant, Option<Arc<Receipt>>)> {
+        let dir = self.dir.as_deref()?;
+        match std::fs::symlink_metadata(dir.join("grant.json")) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Some((self.grant()?, None)),
+        }
+        if !eligible {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{FileTypeExt, MetadataExt};
+            let path = dir.join("request.sock");
+            let uid = unsafe { hbb_common::libc::geteuid() };
+            let private = |m: &std::fs::Metadata| m.uid() == uid && m.mode() & 0o077 == 0;
+            let sm = std::fs::symlink_metadata(&path).ok()?;
+            let dm = std::fs::symlink_metadata(dir).ok()?;
+            if !private(&dm) || !dm.is_dir() || dir.canonicalize().ok()? != dir
+                || !private(&sm) || !sm.file_type().is_socket() || sm.nlink() != 1
+            {
+                return None;
+            }
+            let before = now_ms();
+            return tokio::time::timeout(Duration::from_millis(650), async {
+                let mut link = tokio::net::UnixStream::connect(path).await.ok()?;
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                if link.peer_cred().ok()?.uid() != uid {
+                    return None;
+                }
+                link.write_all(b"rd-webrtc-1\n").await.ok()?;
+                let mut reply = [0u8; 33];
+                link.read_exact(&mut reply).await.ok()?;
+                let g = self.requested()?;
+                if reply[32] != b'\n' || reply[..32] != *g.id.as_bytes() || g.issued_ms < before
+                    || !matches!(std::fs::symlink_metadata(dir.join("grant.json")),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+                {
+                    return None;
+                }
+                Some((g, Some(Arc::new(Receipt { _link: link }))))
+            }).await.ok()?;
+        }
+        #[cfg(not(unix))]
+        None
+    }
+
     pub fn sockets(&self, g: &Grant) -> Option<Sockets> {
-        if self.grant().as_ref() != Some(g) {
+        if !self.active(g) {
             return None;
         }
         let s = self.file::<Sockets>("sockets.json")?;
@@ -266,6 +340,7 @@ mod tests {
 
     fn grant() -> Grant {
         Grant {
+            requested: false,
             id: "ab".repeat(16),
             issued_ms: 1,
             until_ms: 20_000,
@@ -382,5 +457,85 @@ mod tests {
         assert!(!s.matches(&g, 611));
         s.viewer_udp.push("[2001:db8::1]:43002".parse().unwrap());
         assert!(!s.matches(&g, 610));
+    }
+
+    #[cfg(unix)]
+    mod demand {
+        use super::*;
+        use std::{fs, os::unix::fs::{DirBuilderExt, PermissionsExt}};
+
+        struct Temp(PathBuf);
+        impl Drop for Temp {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn fixture() -> (Temp, Trust, tokio::net::UnixListener) {
+            let dir = std::env::temp_dir().canonicalize().unwrap()
+                .join(format!("rd-{}", uuid::Uuid::new_v4()));
+            fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+            let socket = dir.join("request.sock");
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            fs::set_permissions(socket, fs::Permissions::from_mode(0o600)).unwrap();
+            (Temp(dir.clone()), Trust { dir: Some(dir), started_ms: now_ms()-1 }, listener)
+        }
+
+        fn publish(root: &Path, name: &str) {
+            let at = now_ms();
+            let data = serde_json::json!({
+                "id":"ab".repeat(16), "issued_ms":at, "until_ms":at+20000,
+                "user_id":1, "viewer_id":"100001", "viewer_uuid":"fixture",
+                "viewer_ip":{"bind":"authenticated-tcp6-once-v1"},
+                "target_id":"100002", "target_ip":"2001:db8::2",
+                "target_pk_sha256":"1".repeat(64), "target_uuid_sha256":"2".repeat(64),
+                "webrtc":true, "ipv6":false, "udp":false
+            });
+            fs::write(root.join(name), data.to_string()).unwrap();
+            fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        #[tokio::test]
+        async fn request_needs_private_socket_and_matching_receipt() {
+            let (root, trust, server) = fixture();
+            for ok in [false, true] {
+                let handler = async {
+                    let (mut stream, _) = server.accept().await.unwrap();
+                    let mut buf = [0; 12];
+                    stream.read_exact(&mut buf).await.unwrap();
+                    assert_eq!(&buf, b"rd-webrtc-1\n");
+                    publish(&root.0, "request.json");
+                    let id = if ok { "ab" } else { "00" };
+                    stream.write_all(format!("{}\n", id.repeat(16)).as_bytes()).await.unwrap();
+                    stream
+                };
+                let (result, mut stream) = tokio::join!(trust.for_offer(true), handler);
+                assert_eq!(result.is_some(), ok);
+                if let Some((g, receipt)) = result {
+                    assert!(g.requested && trust.active(&g) && receipt.is_some());
+                    assert!(trust.grant().is_none());
+                    fs::remove_file(root.0.join("request.json")).unwrap();
+                    assert!(!trust.active(&g));
+                }
+                assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+            }
+        }
+
+        #[tokio::test]
+        async fn no_implicit_activation_or_manual_replacement() {
+            let (root, trust, server) = fixture();
+            publish(&root.0, "request.json");
+            assert!(trust.for_offer(false).await.is_none());
+            fs::write(root.0.join("grant.json"), "invalid").unwrap();
+            assert!(trust.for_offer(true).await.is_none());
+            publish(&root.0, "grant.json");
+            assert!(matches!(trust.for_offer(true).await, Some((_, None))));
+            fs::remove_file(root.0.join("grant.json")).unwrap();
+            fs::set_permissions(root.0.join("request.sock"), fs::Permissions::from_mode(0o666)).unwrap();
+            assert!(trust.for_offer(true).await.is_none());
+            assert!(tokio::time::timeout(Duration::from_millis(15), server.accept()).await.is_err());
+            drop(server);
+            assert!(trust.for_offer(true).await.is_none());
+        }
     }
 }

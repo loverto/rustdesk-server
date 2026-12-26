@@ -29,6 +29,7 @@ struct Registration {
 struct Session {
     id: AttemptId,
     grant: Arc<Grant>,
+    _receipt: Option<Arc<trust::Receipt>>,
     viewer: Out,
     target: Out,
     registered: SocketAddr,
@@ -460,7 +461,16 @@ impl RendezvousServer {
             event("checks_busy");
             return None;
         };
-        let Some(g) = self.direct.trust.grant() else {
+        let requestable = gate.single_offer
+            && gate.permits(Transport::WebRtc)
+            && addr.is_ipv6()
+            && registered.is_ipv6()
+            && addr.ip() != registered.ip()
+            && addr.port() >= 1024
+            && AddrMangle::decode(&base.socket_addr) == addr
+            && self.direct.lock().registered.get(&registered)
+                .is_some_and(|r| r.id == ph.id && !r.out.is_closed());
+        let Some((g, receipt)) = self.direct.trust.for_offer(requestable).await else {
             event("grant_unavailable");
             return None;
         };
@@ -570,7 +580,7 @@ impl RendezvousServer {
         };
         // Re-read after the asynchronous login and witness checks. A withdrawn
         // or replaced approval must not bind even if it was valid on arrival.
-        if channel_bound && self.direct.trust.grant().as_ref() != Some(&g) {
+        if channel_bound && !self.direct.trust.active(&g) {
             event("grant_unavailable");
             return None;
         }
@@ -604,6 +614,7 @@ impl RendezvousServer {
         let session = Session {
             id,
             grant: Arc::new(g),
+            _receipt: receipt,
             viewer: out.clone(),
             target: target.clone(),
             registered,
@@ -825,7 +836,7 @@ impl RendezvousServer {
             authenticated_pair: self
                 .pinned_control(g, session.registered, &session.target)
                 .await,
-            authorized_pair: self.direct.trust.grant().as_ref() == Some(g),
+            authorized_pair: self.direct.trust.active(g),
             endpoints_verified: direct_ready || is_relay,
             mutually_supported: stock(response.version()),
             encrypted_session_required: self.inner.sk.is_some(),
@@ -928,7 +939,7 @@ impl RendezvousServer {
             .await;
         if checked.is_none()
             || !self.pinned_control(g, s.registered, &s.target).await
-            || self.direct.trust.grant().as_ref() != Some(g)
+            || !self.direct.trust.active(g)
         {
             event("ice_unwitnessed");
             return;

@@ -122,6 +122,36 @@ not media success. `viewer_channel_denied` or `viewer_channel_spent`
 leaves the normal relay path available. `pair_mismatch` still covers
 wrong target ID, wrong target IP, or an explicit viewer-IP mismatch.
 
+## Recipient-supervised, on-demand WebRTC
+
+The optional `tools/p2p/on_demand.py` adapter serves a **separately consented**
+fixed pair over an authenticated duplex pipe. It has no default entry point,
+auto-start or unattended renewal. Scope the foreground delegation to the
+current login, enrolled viewer, recipient, process, registration and server
+instance, with a hard end (at most 24 hours). Require a new review after
+logout, replacement, restart or expiry. Merely deploying hbbs or observing a
+previous connection is never consent. Stop the recipient process to withdraw
+permission for new exchanges. Existing remote-control sessions remain governed
+by the stock clients.
+
+The Linux operator binds `request.sock` (0600, same service UID) inside the
+private read-only hbbs mount. Production callers must check the expected hbbs
+PID and recheck the approved identities and registration at each activation.
+Idle state contains **no** grant, viewer pin or proof. When `grant.json` is
+absent, a keyed encrypted single WebRTC offer between distinct IPv6 endpoints
+and a registered recipient may wake the operator. A malformed or expired
+manual grant never falls through. The only request bytes are `rd-webrtc-1\n`;
+no user data or endpoint is supplied. A wake-up is not authentication.
+
+After a fresh recipient observation the operator returns a new grant ID and
+publishes a matching `request.json` for at most 20 seconds. The broker waits
+at most 650 ms; a stale file without a matching live response is inert. The
+normal API login, exact pair, SDP, target socket, one-use and ICE checks all
+still apply. EOF ends the exchange and withdraws the temporary files.
+Timeout, missing operator or a failed check preserves the stock legacy path.
+Run `python3 -E -B tools/p2p/test_on_demand.py -v` on Linux for the private
+IPC tests. No production process, device, account or network is required.
+
 ## Routing and limits
 
 * For `webrtc`, a target-only observation can suffice: no viewer candidate
@@ -156,7 +186,7 @@ wrong target ID, wrong target IP, or an explicit viewer-IP mismatch.
   and `v6` indicate **field presence only**, not successful login, validated
   addresses or a valid SDP. The fields belong to one request, not one user.
   A separate TCP-only round is normal. `grant_unavailable`, `pair_mismatch`,
-  `target_unregistered`, `target_pin_denied`, `viewer_identity_unavailable`
+`target_unregistered`, `target_pin_denied`, `viewer_identity_unavailable`
   and `proof_unavailable` distinguish later failures. Neither an ICE field
    nor a private identity response is evidence of direct data transport.
    The same line now carries `release`, a fixed category for the **parsed**
