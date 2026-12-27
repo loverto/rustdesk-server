@@ -124,6 +124,32 @@ wrong target ID, wrong target IP, or an explicit viewer-IP mismatch.
 
 ## Recipient-supervised, on-demand WebRTC
 
+**Optional separate host address.** On a multi-address IPv6 interface, stock
+WebRTC can select a different source than TCP to hbbs. A recipient may pin
+exactly one additional `/64` interface member for host ICE only. Use
+`ice_host.select_pin` at enrollment and `ice_host.sample` on every observation
+of the same signed process. Never source this pin from a candidate. The OS
+source query uses UDP `connect` without transmitting. The pin must still be
+selected on that interface and each port must be bound to it explicitly on
+an unconnected UDP socket. No wildcard projection. A prefix match alone is
+not ownership evidence. Pass the canonical IP only over the authenticated
+private channel to `serve(ice_ip=...)`; the sample extension is `ice`.
+
+The broker requires `target_ice_ip` in a live one-shot request (at most
+20 seconds) **and** that exact address and port in `target_ice_udp` in a
+fresh sample. Both registration and candidate TCP must still be witnessed
+on `target_ip`. This changes neither viewer/mapped ICE nor UDP/KCP. Without
+the extension all previous address restrictions apply. `ice_target_separate_v6`
+marks a forwarded second-address host candidate, not a working media path.
+`ice_target_address_denied` and `ice_target_channel_denied` are bounded,
+address-free diagnostics.
+
+`C` on the private sample pipe cancels a round that missed the control clock
+or sampling bound, never authorizes it. Only after cleanup and `E` may the
+same delegation consider a fresh request. No retry of a sample, extension
+of the time limit, or recovery from loss of the pipe, invalid observations
+or identity drift is implied.
+
 The optional `tools/p2p/on_demand.py` adapter serves a **separately consented**
 fixed pair over an authenticated duplex pipe. It has no default entry point,
 auto-start or unattended renewal. Scope the foreground delegation to the

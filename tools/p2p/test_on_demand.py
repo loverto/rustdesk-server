@@ -1,12 +1,15 @@
 """Linux, temporary directories and private IPC only. No RustDesk or accounts."""
 import concurrent.futures
+import ipaddress
 import json
 import os
 from pathlib import Path
 import socket
 import tempfile
 import threading
+from types import SimpleNamespace as NS
 import unittest
+import ice_host
 import on_demand as d
 
 
@@ -44,6 +47,102 @@ class DemandTest(unittest.TestCase):
         for k, value in [('seconds', 86401), ('seconds', -1), ('consent', False)]:
             with self.assertRaises(ValueError):
                 d.serve(*self.args, **dict(self.kw, **{k:value}))
+
+    def test_os_selected_host_requires_one_interface_and_exact_unconnected_bind(self):
+        reg, alt, server = map(ipaddress.IPv6Address, ['2001:db8::2','2001:db8::3','2001:db8::5'])
+        def entry(ip):
+            return NS(family=socket.AF_INET6, address=str(ip), netmask=ice_host.MASK)
+        interfaces = {'en0':[entry(reg),entry(alt)], 'en1':[entry(server)]}
+        pick = lambda ips: alt
+        pin = ice_host.select_pin(interfaces, reg, server, pick)
+        self.assertEqual(pin, ('en0', alt))
+        for chosen in [None, server, reg, ipaddress.IPv6Address('2001:db8::4')]:
+            self.assertIsNone(ice_host.select_pin(interfaces, reg, server, lambda ips:chosen))
+        def row(ip, n, remote=None, kind=socket.SOCK_DGRAM):
+            return NS(family=socket.AF_INET6, type=kind, laddr=NS(ip=str(ip), port=n), raddr=remote)
+        rows = [row(alt,42000), row(alt,80), row(reg,42001), row('::',42002), row(alt,42003,True),
+                row(alt,42004,kind=socket.SOCK_STREAM), row(server,42005)]
+        self.assertEqual(ice_host.sample(interfaces, rows, reg, server, pin, pick),
+                         dict(ip=str(alt), udp=[42000]))
+        for moved in [{'en0':[entry(reg)], 'en1':[entry(alt)]}, {'en1':interfaces['en0']},
+                      dict(interfaces, en1=[entry(reg)])]:
+            with self.assertRaises(ValueError):
+                ice_host.sample(moved, rows, reg, server, pin, pick)
+        with self.assertRaises(ValueError):
+            ice_host.sample(interfaces, rows, reg, server, pin, lambda ips:reg)
+
+    def test_host_pin_rejected_for_other_prefix_or_scope(self):
+        for invalid in ['2001:db8::2', '2001:db8:0:1::3', '2001:db8::', '::', '192.0.2.3',
+                        'fd00::2', 'fe80::3', '2001:db8::3%en0', '2001:db8::03']:
+            with self.assertRaises(ValueError):
+                d.serve(*self.args, ice_ip=invalid, **self.kw)
+
+    def test_unpinned_malformed_and_moved_host_witness_rejected(self):
+        g = d.approve.grant(self.review[-1],20,['webrtc'],1000,bind_tcp6=True)
+        row = dict(grant=g['id'], ms=1100, role='target', ip=g['target_ip'], tcp=[41000], udp=[],
+                   ice=dict(ip='2001:db8::3', udp=[42000]))
+        with self.assertRaises(ValueError):
+            d.verified_row(g, row, 1200)
+        g['target_ice_ip'] = row['ice']['ip']
+        self.assertEqual(d.verified_row(g, row, 1200)[1], ['[2001:db8::3]:42000'])
+        for bad in [None, dict(ip='2001:db8::4',udp=[42000]), dict(row['ice'],tcp=[]),
+                    *[dict(row['ice'],udp=p) for p in [[0],[True],[65536],[42000,42000],'42000']]]:
+            with self.assertRaises(ValueError):
+                d.verified_row(g, dict(row, ice=bad), 1200)
+        with self.assertRaises(ValueError):
+            d.verified_row(g, row, 1701)
+
+    def test_late_command_and_slow_sample_abort_only_that_exchange(self):
+        ready, closed = threading.Event(), threading.Event()
+        events = []
+        active = [0]
+        def event(kind, values):
+            if kind == 'ready':
+                ready.set()
+            if kind == 'requested':
+                active[0] += 1
+                if active[0] == 1:
+                    d.time.sleep(.185)
+            if kind == 'closed':
+                events.append(values)
+                closed.set()
+        def observe():
+            if active[0] == 2:
+                d.time.sleep(.215)
+            return dict(ip='2001:db8::2', tcp=[41000], udp=[], ice=dict(ip='2001:db8::3',udp=[42000]))
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            broker = pool.submit(d.serve,*self.args,ice_ip='2001:db8::3',**self.kw)
+            receiver = pool.submit(d.respond,self.reader,self.writer,observe,lambda:None,event,seconds=45)
+            try:
+                self.assertTrue(ready.wait(2))
+                for cancellation in ('control_late','sample_time',None):
+                    closed.clear()
+                    c = self.request()
+                    reply = c.recv(33,socket.MSG_WAITALL)
+                    if cancellation:
+                        self.assertEqual(reply,b'')
+                    else:
+                        g = json.loads((self.proof/'request.json').read_bytes())
+                        self.assertEqual(reply,g['id'].encode()+b'\n')
+                        self.assertEqual(g['target_ice_ip'],'2001:db8::3')
+                        proof = json.loads((self.proof/'sockets.json').read_bytes())
+                        self.assertEqual(proof['target_ice_udp'],['[2001:db8::3]:42000'])
+                        self.assertEqual(proof['target_udp']+proof['viewer_udp'],[])
+                    c.close()
+                    self.assertTrue(closed.wait(2))
+                    self.assertEqual(events[-1].get('cancelled'), cancellation)
+                    self.assertEqual(events[-1]['samples']==0, bool(cancellation))
+                    self.assertEqual(list(self.proof.iterdir()),[self.proof/'request.sock'])
+                    self.assertFalse(list(self.viewer.iterdir()))
+            finally:
+                os.close(self.writer)
+                self.fds.remove(self.writer)
+                broker.result(timeout=3)
+                os.close(self.args[-1])
+                self.fds.remove(self.args[-1])
+                with self.assertRaises(EOFError):
+                    receiver.result(timeout=3)
+        self.assertFalse(list(self.proof.iterdir()) or list(self.viewer.iterdir()))
 
     def test_adjacent_close_next_offer_and_expiry_are_framed(self):
         first=b'E{"samples":1,"age_ms":12}\n'

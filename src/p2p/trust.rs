@@ -41,6 +41,9 @@ pub(super) struct Grant {
     viewer_ip: ViewerSource,
     pub target_id: String,
     pub target_ip: IpAddr,
+    // One OS-selected address for a host ICE socket, never an alias for
+    // registration, signaling, a viewer, a mapped port or a KCP endpoint.
+    target_ice_ip: Option<IpAddr>,
     pub target_uuid_sha256: String,
     pub target_pk_sha256: String,
     pub udp: bool,
@@ -55,6 +58,8 @@ pub(super) struct Sockets {
     sampled_ms: u64,
     pub target_tcp: Vec<SocketAddr>,
     pub target_udp: Vec<SocketAddr>,
+    #[serde(default)]
+    target_ice_udp: Vec<SocketAddr>,
     pub viewer_udp: Vec<SocketAddr>,
 }
 
@@ -93,8 +98,27 @@ impl Grant {
         self.channel_bound()
             && addr.port() >= 1024
             && addr.ip() != self.target_ip
+            && Some(addr.ip()) != self.target_ice_ip
             && Self::scope(addr.ip()).is_some()
             && Self::scope(addr.ip()) == Self::scope(self.target_ip)
+    }
+
+    fn valid_ice_pin(&self) -> bool {
+        let Some(ip) = self.target_ice_ip else {
+            return true;
+        };
+        let (IpAddr::V6(reg), IpAddr::V6(host)) = (self.target_ip, ip) else {
+            return false;
+        };
+        self.requested && self.channel_bound() && self.webrtc && !self.udp && !self.ipv6
+            && self.until_ms.saturating_sub(self.issued_ms) <= 20_000
+            && Self::scope(ip).is_some() && reg != host
+            && reg.octets()[..8] == host.octets()[..8] && host.octets()[8..] != [0; 8]
+    }
+
+    pub fn target_candidate(&self, endpoint: SocketAddr, host: bool) -> bool {
+        endpoint.ip() == self.target_ip
+            || (host && Some(endpoint.ip()) == self.target_ice_ip && self.valid_ice_pin())
     }
 
     fn valid(&self, now: u64) -> bool {
@@ -130,6 +154,7 @@ impl Grant {
                 }
             }
             && routable(self.target_ip)
+            && self.valid_ice_pin()
             && (self.udp || self.ipv6 || self.webrtc)
     }
 
@@ -209,10 +234,10 @@ impl Trust {
 
     fn requested(&self) -> Option<Grant> {
         let mut g = self.file::<Grant>("request.json")?;
+        g.requested = true;
         if !g.valid(now_ms()) || !g.channel_bound() || g.issued_ms <= self.started_ms {
             return None;
         }
-        g.requested = true;
         Some(g)
     }
 
@@ -317,6 +342,14 @@ impl Trust {
 }
 
 impl Sockets {
+    pub fn target_witness(&self, g: &Grant, endpoint: SocketAddr, host: bool) -> bool {
+        if endpoint.ip() == g.target_ip {
+            self.target_udp.contains(&endpoint)
+        } else {
+            g.target_candidate(endpoint, host) && self.target_ice_udp.contains(&endpoint)
+        }
+    }
+
     fn matches(&self, g: &Grant, now: u64) -> bool {
         self.grant == g.id
             && self.sampled_ms >= g.issued_ms
@@ -324,6 +357,7 @@ impl Sockets {
             && [
                 (&self.target_tcp, Some(g.target_ip)),
                 (&self.target_udp, Some(g.target_ip)),
+                (&self.target_ice_udp, g.target_ice_ip),
                 // No mobile viewer address/port can enter the candidate path.
                 (&self.viewer_udp, g.exact_viewer()),
             ]
@@ -350,6 +384,7 @@ mod tests {
             viewer_ip: ViewerSource::Exact("192.0.2.1".parse().unwrap()),
             target_id: "100002".into(),
             target_ip: "192.0.2.2".parse().unwrap(),
+            target_ice_ip: None,
             target_uuid_sha256: hex::encode(sha256::hash(b"device")),
             target_pk_sha256: hex::encode(sha256::hash(&[42; 32])),
             udp: true,
@@ -385,6 +420,7 @@ mod tests {
             sampled_ms: 1000,
             target_tcp: vec!["192.0.2.2:43000".parse().unwrap()],
             target_udp: vec!["192.0.2.2:40231".parse().unwrap()],
+            target_ice_udp: vec![],
             viewer_udp: vec![],
         };
         assert!(s.matches(&g, 1100));
@@ -451,12 +487,71 @@ mod tests {
             sampled_ms: 10,
             target_tcp: vec!["[2001:db8::2]:43000".parse().unwrap()],
             target_udp: vec!["[2001:db8::2]:43001".parse().unwrap()],
+            target_ice_udp: vec![],
             viewer_udp: vec![],
         };
         assert!(s.matches(&g, 610));
         assert!(!s.matches(&g, 611));
         s.viewer_udp.push("[2001:db8::1]:43002".parse().unwrap());
         assert!(!s.matches(&g, 610));
+    }
+
+    #[test]
+    fn host_pin_is_not_a_prefix_or_a_registration() {
+        let mut g = channel();
+        let ep = "[2001:db8::3]:41001".parse::<SocketAddr>().unwrap();
+        g.target_ice_ip = Some(ep.ip());
+        assert!(!g.valid(10)); // not a request
+        g.requested = true;
+        assert!(g.valid(10));
+        assert!(!g.channel_peer(ep));
+        assert!(g.target_candidate(ep, true));
+        assert!(!g.target_candidate(ep, false));
+        assert!(!g.target_candidate("[2001:db8::4]:41001".parse().unwrap(), true));
+        for bad in ["::", "2001:db8::", "2001:db8::2", "2001:db8:0:1::3", "192.0.2.3", "fd00::3"] {
+            g.target_ice_ip = Some(bad.parse().unwrap());
+            assert!(!g.valid(10));
+        }
+        g.target_ice_ip = Some(ep.ip());
+        g.until_ms = g.issued_ms + 20_001;
+        assert!(!g.valid(10));
+        g.until_ms = g.issued_ms + 20_000;
+        g.viewer_ip = ViewerSource::Exact("2001:db8::1".parse().unwrap());
+        assert!(!g.valid(10));
+    }
+
+    #[test]
+    fn separate_udp_witness_needs_exact_ip_port_type_and_grant() {
+        let mut g = channel();
+        let ep = "[2001:db8::3]:41001".parse::<SocketAddr>().unwrap();
+        let mut s = Sockets {
+            grant: g.id.clone(), sampled_ms: 100,
+            target_tcp: vec!["[2001:db8::2]:41000".parse().unwrap()],
+            target_udp: vec!["[2001:db8::2]:41001".parse().unwrap()],
+            target_ice_udp: vec![ep], viewer_udp: vec![],
+        };
+        assert!(!s.matches(&g, 100));
+        g.requested = true;
+        g.target_ice_ip = Some(ep.ip());
+        assert!(s.matches(&g, 700) && !s.matches(&g, 701));
+        assert!(s.target_witness(&g, ep, true));
+        assert!(!s.target_witness(&g, ep, false));
+        assert!(!s.target_witness(&g, "[2001:db8::3]:41002".parse().unwrap(), true));
+        s.target_ice_udp.clear();
+        assert!(!s.target_witness(&g, ep, true));
+        for other in ["[2001:db8::3]:80", "[2001:db8::4]:41001", "[2001:db8::2]:41001"] {
+            s.target_ice_udp = vec![other.parse().unwrap()];
+            assert!(!s.matches(&g, 100));
+        }
+        s.target_ice_udp = vec![ep];
+        s.target_tcp.push(ep);
+        assert!(!s.matches(&g, 100));
+        s.target_tcp.pop();
+        s.target_udp.push(ep);
+        assert!(!s.matches(&g, 100));
+        s.target_udp.pop();
+        s.grant = "ff".repeat(16);
+        assert!(!s.matches(&g, 100));
     }
 
     #[cfg(unix)]

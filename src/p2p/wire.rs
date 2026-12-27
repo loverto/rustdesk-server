@@ -150,6 +150,7 @@ pub(in crate::rendezvous_server) struct Ice {
     pub route: Vec<u8>,
     pub session: String,
     pub endpoint: SocketAddr,
+    pub host: bool,
     json: String,
 }
 
@@ -207,6 +208,7 @@ impl Ice {
             return None;
         }
         let ip = ip.parse::<IpAddr>().ok()?;
+        let host = *kind == "host";
         let port = port.parse::<u16>().ok()?;
         if port < 1024 || ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
             return None;
@@ -231,6 +233,7 @@ impl Ice {
             route: route.to_vec(),
             session: session.to_owned(),
             endpoint: SocketAddr::new(ip, port),
+            host,
             json: serde_json::to_string(&c).ok()?,
         })
     }
@@ -325,6 +328,8 @@ mod tests {
         let x = Ice::read(&msg).unwrap();
         assert_eq!(x.id, "123456");
         assert_eq!(x.endpoint, "[2001:db8::1]:41352".parse().unwrap());
+        assert!(x.host);
+        assert!(!Ice::read(&ice("1 1 udp 1 2001:db8::1 41352 typ srflx raddr :: rport 0")).unwrap().host);
         assert!(Ice::read(&x.message()).is_none());
         put(&mut msg, ICE, b"more");
         assert!(Ice::read(&msg).is_none());

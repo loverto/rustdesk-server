@@ -6,6 +6,7 @@ live recheck and an authenticated duplex pipe to the enrolled recipient.
 """
 import contextlib
 import fcntl
+import ipaddress
 import json
 import os
 import select
@@ -88,7 +89,22 @@ def accept(server, expected_pid):
         raise
 
 
-def exchange(conn, root, viewer, reviewed, port, rx, tx, seconds, stats):
+def verified_row(g, row, now):
+    """Keep the extra host pin out of the generic TCP, UDP and viewer lists."""
+    extra = []
+    if 'target_ice_ip' in g:
+        row = row.copy()
+        ice = row.pop('ice', None)
+        require(type(ice) is dict and set(ice) == {'ip', 'udp'} and ice['ip'] == g['target_ice_ip'])
+        ports = ice['udp']
+        require(type(ports) is list and len(ports) <= 64
+                and all(type(n) is int and 1024 <= n <= 65535 for n in ports)
+                and len(set(ports)) == len(ports))
+        extra = [f"[{ice['ip']}]:{n}" for n in ports]
+    return approve.verify_sample('target', g, row, now), extra
+
+
+def exchange(conn, root, viewer, reviewed, port, rx, tx, seconds, stats, ice_ip):
     profile, anchor, login, pair = reviewed
     require(all(pair[k] == profile[k] for k in ('viewer_uuid', 'viewer_id', 'user_id')))
     with tempfile.TemporaryDirectory(dir=root) as tmp, contextlib.ExitStack() as cleanup:
@@ -97,6 +113,8 @@ def exchange(conn, root, viewer, reviewed, port, rx, tx, seconds, stats):
         profile_file.chmod(0o600)
         cleanup.enter_context(ios_viewer.confirmed(viewer, profile_file, anchor, login, seconds))
         g = approve.grant(pair, seconds, ['webrtc'], approve.now(), bind_tcp6=True)
+        if ice_ip is not None:
+            g['target_ice_ip'] = ice_ip
         deadline = time.monotonic() + seconds
         request, sockets = root/'request.json', root/'sockets.json'
         require(not any(os.path.lexists(p) for p in (request, sockets, root/'grant.json')))
@@ -111,9 +129,14 @@ def exchange(conn, root, viewer, reviewed, port, rx, tx, seconds, stats):
         # receipt; until then request.json is not accessible to hbbs.
         send(tx, b'G' + g['id'].encode() + b' ' + str(g['issued_ms']).encode())
         while True:
-            row = json.loads(receive(rx, .65), object_pairs_hook=ios_viewer.unique)
+            raw = receive(rx, .65)
+            if raw == b'C':
+                # Never continue this exchange after a late control or sample.
+                # The peer must wait for E, after removal, before another G.
+                break
+            row = json.loads(raw, object_pairs_hook=ios_viewer.unique)
             now = approve.now()
-            sample = approve.verify_sample('target', g, row, now)
+            sample, extra = verified_row(g, row, now)
             require(sample['ms'] > previous and port in row['tcp'])
             previous = sample['ms']
             if select.select([conn], [], [], 0)[0]:
@@ -127,7 +150,10 @@ def exchange(conn, root, viewer, reviewed, port, rx, tx, seconds, stats):
             require(not os.path.lexists(root/'grant.json'))
             if current:
                 require(inode(sockets) == current)
-            approve.publish(root, sockets.name, approve.combine(g, {'target': sample}))
+            proof = approve.combine(g, {'target': sample})
+            if ice_ip is not None:
+                proof['target_ice_udp'] = extra
+            approve.publish(root, sockets.name, proof)
             current = inode(sockets)
             stats['samples'] += 1
             stats['age_ms'] = max(stats['age_ms'], now - previous)
@@ -141,11 +167,16 @@ def exchange(conn, root, viewer, reviewed, port, rx, tx, seconds, stats):
             send(tx, b'A' + str(approve.now()).encode())
 
 
-def serve(root, viewer, reviewed, review, port, rx, tx, *, seconds, expected_pid, consent):
+def serve(root, viewer, reviewed, review, port, rx, tx, *, seconds, expected_pid, consent, ice_ip=None):
     """One non-transferable, bounded foreground delegation. EOF revokes it."""
     require(consent is True and type(seconds) is int and 25 <= seconds <= 86400)
     require(root != viewer and rx != tx and type(port) is int and 1024 <= port <= 65535)
     require(expected_pid is None or type(expected_pid) is int and expected_pid > 0)
+    if ice_ip is not None:
+        import ice_host
+        require(type(ice_ip) is str and str(ipaddress.IPv6Address(ice_ip)) == ice_ip
+                and ice_host.valid(ipaddress.IPv6Address(reviewed[-1]['target_ip']),
+                                   ipaddress.IPv6Address(ice_ip)))
     approve.private(viewer, True)
     require(not os.path.lexists(viewer/'ios.json') and review() == reviewed)
     end = time.monotonic() + seconds
@@ -175,7 +206,7 @@ def serve(root, viewer, reviewed, review, port, rx, tx, *, seconds, expected_pid
                 if duration < 3:
                     break
                 stats = dict(samples=0, age_ms=0)
-                exchange(conn, root, viewer, reviewed, port, rx, tx, duration, stats)
+                exchange(conn, root, viewer, reviewed, port, rx, tx, duration, stats, ice_ip)
                 require(not any(os.path.lexists(p) for p in
                                 (root/'request.json', root/'sockets.json', viewer/'ios.json')))
                 send(tx, b'E' + json.dumps(stats, separators=(',', ':')).encode())
@@ -188,6 +219,7 @@ def respond(rx, tx, observe, check_live, notify, *, seconds):
     require(receive(rx, 8, control=True) == b'R')
     notify('ready', {})
     grant = None
+    cancelled = None
     while time.monotonic() < end:
         msg = receive(rx, 14 if grant is None else 2, control=True)
         if msg == b'X' and grant is None:
@@ -200,9 +232,13 @@ def respond(rx, tx, observe, check_live, notify, *, seconds):
             stats = json.loads(msg[1:])
             require(set(stats) == {'samples', 'age_ms'} and
                     all(type(n) is int and n >= 0 for n in stats.values()) and stats['age_ms'] <= 600)
+            if cancelled:
+                stats['cancelled'] = cancelled
             notify('closed', stats)
             grant = None
+            cancelled = None
             continue
+        require(cancelled is None)
         if grant is None:
             require(msg.startswith(b'G'))
             ident, then = msg[1:].split()
@@ -214,16 +250,22 @@ def respond(rx, tx, observe, check_live, notify, *, seconds):
             then = msg[1:]
         require(then.isdigit())
         delta = approve.now() - int(then)
-        require(-120 <= delta <= 150)
+        if not -120 <= delta <= 150:
+            cancelled = 'control_late' if delta > 150 else 'clock_ahead'
+            send(tx, b'C')
+            continue
         # Account for either clock leading. Never send a future timestamp
         # or change the timestamp of an observation already taken.
         if delta < 0:
             time.sleep(-delta/1000)
         stamp = approve.now()
         row = observe()
-        require(set(row) == {'ip','tcp','udp'})
+        require(set(row) in ({'ip','tcp','udp'}, {'ip','tcp','udp','ice'}))
         row.update(ms=stamp, role='target', grant=grant)
         time.sleep(max(.025, (delta+12)/1000))
-        require(0 <= approve.now()-stamp <= 200)
+        if not 0 <= approve.now()-stamp <= 200:
+            cancelled = 'sample_time'
+            send(tx, b'C')
+            continue
         send(tx, json.dumps(row, separators=(',', ':')).encode())
     raise TimeoutError('Delegation expired')

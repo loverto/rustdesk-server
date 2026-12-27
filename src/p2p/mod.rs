@@ -908,19 +908,24 @@ impl RendezvousServer {
             return;
         };
         let g = &s.grant;
-        if s.transport != Transport::WebRtc
-            || ice.session != s.fingerprint
-            || ice.endpoint.ip() != source.ip()
-        {
+        if s.transport != Transport::WebRtc || ice.session != s.fingerprint {
             return;
         }
         let to = if from_viewer {
-            if g.channel_bound() || !out.same_channel(&s.viewer) || ice.id != g.target_id {
+            if g.channel_bound() || ice.endpoint.ip() != source.ip()
+                || !out.same_channel(&s.viewer) || ice.id != g.target_id {
                 return;
             }
             &s.target
         } else {
             if source.ip() != g.target_ip || witness != Some(g.id.as_str()) {
+                event("ice_target_channel_denied");
+                return;
+            }
+            if !g.target_candidate(ice.endpoint, ice.host) {
+                if ice.endpoint.is_ipv6() && ice.host {
+                    event("ice_target_address_denied");
+                }
                 return;
             }
             &s.viewer
@@ -933,7 +938,7 @@ impl RendezvousServer {
                     && if from_viewer {
                         p.viewer_udp.contains(&ice.endpoint)
                     } else {
-                        p.target_tcp.contains(&source) && p.target_udp.contains(&ice.endpoint)
+                        p.target_tcp.contains(&source) && p.target_witness(g, ice.endpoint, ice.host)
                     }
             })
             .await;
@@ -959,6 +964,9 @@ impl RendezvousServer {
             return;
         }
         permit.send(ice.message());
+        if !from_viewer && ice.endpoint.ip() != g.target_ip {
+            event("ice_target_separate_v6");
+        }
         event(if from_viewer {
             "ice_viewer"
         } else {
