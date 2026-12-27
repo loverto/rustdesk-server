@@ -120,6 +120,7 @@ def exchange(conn, root, viewer, reviewed, port, rx, tx, seconds, stats, ice_ip)
         require(not any(os.path.lexists(p) for p in (request, sockets, root/'grant.json')))
         previous = 0
         current = None
+        synchronized = False
         def clear():
             if current:
                 remove(sockets, current)
@@ -129,7 +130,31 @@ def exchange(conn, root, viewer, reviewed, port, rx, tx, seconds, stats, ice_ip)
         # receipt; until then request.json is not accessible to hbbs.
         send(tx, b'G' + g['id'].encode() + b' ' + str(g['issued_ms']).encode())
         while True:
+            due = time.monotonic() + .65
             raw = receive(rx, .65)
+            if raw.startswith((b'T', b'W')):
+                # A time check is NOT an observation. W is only for the gap
+                # after sample 1. T handles one delayed ACK. Neither can be
+                # nested, refresh the proof, or restart the receive timeout.
+                require(current and not synchronized and raw[1:] == g['id'].encode())
+                if raw.startswith(b'W'):
+                    require(stats['samples'] == 1)
+                else:
+                    synchronized = True
+                if (select.select([conn], [], [], 0)[0] or time.monotonic() + .85 >= deadline
+                        or os.path.lexists(root/'grant.json')):
+                    send(tx, b'N')
+                    break
+                require(inode(sockets) == current)
+                floor = approve.now()
+                if floor + 850 >= g['until_ms'] or floor < previous:
+                    send(tx, b'N')
+                    break
+                send(tx, raw + b' ' + str(floor).encode())
+                raw = receive(rx, due - time.monotonic())
+                require(time.monotonic() <= due)
+            else:
+                floor = 0
             if raw == b'C':
                 # Never continue this exchange after a late control or sample.
                 # The peer must wait for E, after removal, before another G.
@@ -137,7 +162,7 @@ def exchange(conn, root, viewer, reviewed, port, rx, tx, seconds, stats, ice_ip)
             row = json.loads(raw, object_pairs_hook=ios_viewer.unique)
             now = approve.now()
             sample, extra = verified_row(g, row, now)
-            require(sample['ms'] > previous and port in row['tcp'])
+            require(sample['ms'] > previous and sample['ms'] >= floor and port in row['tcp'])
             previous = sample['ms']
             if select.select([conn], [], [], 0)[0]:
                 try:
@@ -213,13 +238,60 @@ def serve(root, viewer, reviewed, review, port, rx, tx, *, seconds, expected_pid
         send(tx, b'X')
 
 
-def respond(rx, tx, observe, check_live, notify, *, seconds):
+def await_channels(process, server, first, budget):
+    """A readiness hint only. No socket or timestamp here can enter a proof.
+
+    The first receipt *starts* the offer. Sampling immediately on its ACK
+    often sees the old registration again. Wait briefly for the stock
+    answer and trickle connections plus an explicit host UDP bind, then
+    collect a completely new, independently checked sample. A second slice
+    needs a new control timestamp. Neither slice changes the hbbs wait.
+    """
+    deadline = time.monotonic() + min(.080, budget)
+    host = first.get('ice', first)
+    while time.monotonic() < deadline:
+        require(process.is_running())
+        tcp = set()
+        udp = False
+        for r in process.net_connections('inet'):
+            if r.family != socket.AF_INET6 or not r.laddr or r.laddr.port < 1024:
+                continue
+            local = str(ipaddress.IPv6Address(r.laddr.ip))
+            if (r.type == socket.SOCK_STREAM and r.status == 'ESTABLISHED'
+                    and local == first['ip'] and r.laddr.port not in first['tcp']
+                    and r.raddr and r.raddr.port == 21116 and ipaddress.IPv6Address(r.raddr.ip) == server):
+                tcp.add(r.laddr.port)
+            if (r.type == socket.SOCK_DGRAM and not r.raddr and local == host['ip']
+                    and r.laddr.port not in host['udp']):
+                udp = True
+        if len(tcp) >= 2 and udp:
+            return True
+        time.sleep(.003)
+    return False
+
+
+def clock_check(rx, tx, tag, grant, previous):
+    challenge = tag + grant.encode()
+    send(tx, challenge)
+    response = receive(rx, .65, control=True)
+    if response == b'N':
+        return None
+    echo, tick = response.split()
+    require(echo == challenge and tick.isdigit() and int(tick) >= previous)
+    return int(tick)
+
+
+def respond(rx, tx, observe, check_live, notify, *, seconds, before_second=None):
     """Recipient side. Timestamp before sampling, never refresh a queued row."""
     end = time.monotonic() + seconds + 10
     require(receive(rx, 8, control=True) == b'R')
     notify('ready', {})
     grant = None
     cancelled = None
+    late_ack = None
+    first = None
+    hinted = None
+    readiness_clock = False
     while time.monotonic() < end:
         msg = receive(rx, 14 if grant is None else 2, control=True)
         if msg == b'X' and grant is None:
@@ -234,9 +306,18 @@ def respond(rx, tx, observe, check_live, notify, *, seconds):
                     all(type(n) is int and n >= 0 for n in stats.values()) and stats['age_ms'] <= 600)
             if cancelled:
                 stats['cancelled'] = cancelled
+            if late_ack is not None:
+                stats['late_ack_ms'] = late_ack
+            if hinted is not None:
+                stats['channels_ready'] = hinted
+            if readiness_clock:
+                stats['readiness_clock'] = True
             notify('closed', stats)
             grant = None
             cancelled = None
+            late_ack = None
+            first = hinted = None
+            readiness_clock = False
             continue
         require(cancelled is None)
         if grant is None:
@@ -249,18 +330,54 @@ def respond(rx, tx, observe, check_live, notify, *, seconds):
             require(msg.startswith(b'A'))
             then = msg[1:]
         require(then.isdigit())
-        delta = approve.now() - int(then)
-        if not -120 <= delta <= 150:
-            cancelled = 'control_late' if delta > 150 else 'clock_ahead'
-            send(tx, b'C')
-            continue
-        # Account for either clock leading. Never send a future timestamp
-        # or change the timestamp of an observation already taken.
-        if delta < 0:
-            time.sleep(-delta/1000)
+        tick = int(then)
+        delta = approve.now() - tick
+        # A delayed ACK does not make the recipient's next, not-yet-taken
+        # observation stale. Discard that timing reference. Only one new
+        # clock challenge, on this exact duplex link, can precede a NEW
+        # sample. Never do this for the initial G, or a slow sample.
+        if msg.startswith(b'A') and 150 < delta <= 400 and late_ack is None:
+            late_ack = delta
+            check_live()
+            tick = clock_check(rx, tx, b'T', grant, tick)
+        # Wait only before the second observation, never on a late ACK.
+        # If the first slice ends before the stock offer produces sockets,
+        # discard the clock (not a sample) and check once on the same pipe.
+        for turn in range(2):
+            if tick is None:
+                cancelled = 'ended'
+                break
+            delta = approve.now() - tick
+            if not -120 <= delta <= 150:
+                cancelled = 'control_late' if delta > 150 else 'clock_ahead'
+                break
+            if delta < 0:
+                time.sleep(-delta/1000)
+            if first is None or late_ack is not None:
+                break
+            check_live()
+            budget = max(0, min(.080, .140 - abs(delta)/1000))
+            hinted = bool(before_second(first, budget))
+            age = approve.now() - tick
+            if not 0 <= age <= 150:
+                cancelled = 'control_late' if age > 150 else 'clock_ahead'
+                break
+            if hinted or turn:
+                break
+            readiness_clock = True
+            tick = clock_check(rx, tx, b'W', grant, tick)
+        first = None
         stamp = approve.now()
+        if not cancelled and not 0 <= stamp - tick <= 150:
+            cancelled = 'control_late' if stamp > tick else 'clock_ahead'
+        if cancelled:
+            if cancelled != 'ended':
+                send(tx, b'C')
+            continue
         row = observe()
         require(set(row) in ({'ip','tcp','udp'}, {'ip','tcp','udp','ice'}))
+        if msg.startswith(b'G') and before_second is not None:
+            first = {k:row[k] for k in row}
         row.update(ms=stamp, role='target', grant=grant)
         time.sleep(max(.025, (delta+12)/1000))
         if not 0 <= approve.now()-stamp <= 200:

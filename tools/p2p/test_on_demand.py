@@ -8,6 +8,7 @@ import socket
 import tempfile
 import threading
 from types import SimpleNamespace as NS
+from unittest.mock import patch
 import unittest
 import ice_host
 import on_demand as d
@@ -47,6 +48,251 @@ class DemandTest(unittest.TestCase):
         for k, value in [('seconds', 86401), ('seconds', -1), ('consent', False)]:
             with self.assertRaises(ValueError):
                 d.serve(*self.args, **dict(self.kw, **{k:value}))
+
+    def test_second_ack_delay_requires_a_new_sample_not_a_new_lease(self):
+        ready, closed = threading.Event(), threading.Event()
+        results, samples, ticks = [], [], []
+        count = 0
+        send = d.send
+        def delayed(fd, message):
+            nonlocal count
+            if fd == self.args[-1] and message.startswith(b'A'):
+                count += 1
+                if count == 2:
+                    d.time.sleep(.185)
+            if fd == self.args[-1] and message.startswith(b'T'):
+                ticks.append(int(message.split()[1]))
+            send(fd, message)
+        def event(kind, stats):
+            if kind=='ready':
+                ready.set()
+            if kind=='closed':
+                results.append(stats)
+                closed.set()
+        def sample():
+            samples.append(d.approve.now())
+            return dict(ip='2001:db8::2',tcp=[41000],udp=[42000+len(samples)])
+        with patch.object(d,'send',delayed), concurrent.futures.ThreadPoolExecutor(2) as pool:
+            broker=pool.submit(d.serve,*self.args,**self.kw)
+            peer=pool.submit(d.respond,self.reader,self.writer,sample,lambda:None,event,seconds=45)
+            try:
+                self.assertTrue(ready.wait(2))
+                c=self.request()
+                reply=c.recv(33,socket.MSG_WAITALL)
+                grant=(self.proof/'request.json').read_bytes()
+                self.assertEqual(reply,json.loads(grant)['id'].encode()+b'\n')
+                limit=d.time.monotonic()+1
+                while count<3 and d.time.monotonic()<limit:
+                    d.time.sleep(.005)
+                self.assertGreaterEqual(count,3)
+                self.assertEqual(len(ticks),1)
+                self.assertLess(samples[1],ticks[0])
+                self.assertGreaterEqual(samples[2],ticks[0])
+                self.assertEqual(grant,(self.proof/'request.json').read_bytes())
+                proof=json.loads((self.proof/'sockets.json').read_bytes())
+                self.assertGreaterEqual(proof['sampled_ms'],ticks[0])
+                self.assertNotIn('[2001:db8::2]:42002',proof['target_udp'])
+                c.close()
+                self.assertTrue(closed.wait(1))
+                self.assertNotIn('cancelled',results[0])
+                self.assertGreaterEqual(results[0]['late_ack_ms'],180)
+                self.assertFalse(list(self.viewer.iterdir()))
+            finally:
+                os.close(self.writer)
+                self.fds.remove(self.writer)
+                broker.result(timeout=3)
+                os.close(self.args[-1])
+                self.fds.remove(self.args[-1])
+                with self.assertRaises(EOFError):
+                    peer.result(timeout=3)
+
+    def test_clock_request_not_a_sample_or_authorization(self):
+        for tag in (b'T', b'W'):
+            for case in ('before','mismatch','repeat','old','cancel','closed','nested'):
+                with self.subTest(tag=tag,case=case):
+                    self.clock_request(tag,case)
+
+    def clock_request(self, tag, case):
+        c=None
+        try:
+            with concurrent.futures.ThreadPoolExecutor(1) as pool:
+                task=pool.submit(d.serve,*self.args,**self.kw)
+                self.assertEqual(d.receive(self.reader,1),b'R')
+                c=self.request()
+                g=d.receive(self.reader,1)[1:33]
+                if case!='before':
+                    row=dict(grant=g.decode(),ms=d.approve.now(),ip='2001:db8::2',
+                             role='target',tcp=[41000],udp=[])
+                    d.send(self.writer,json.dumps(row).encode())
+                    self.assertEqual(c.recv(33,socket.MSG_WAITALL),g+b'\n')
+                    self.assertTrue(d.receive(self.reader,1).startswith(b'A'))
+                    old=(self.proof/'sockets.json').read_bytes()
+                    d.time.sleep(.004)
+                if case=='closed':
+                    c.close()
+                d.send(self.writer,tag+(g if case!='mismatch' else b'not-the-id'))
+                if case in ('repeat','old','cancel','nested'):
+                    self.assertEqual(d.receive(self.reader,1).split()[0],tag+g)
+                    self.assertEqual(old,(self.proof/'sockets.json').read_bytes())
+                    other=b'W' if tag==b'T' else b'T'
+                    d.send(self.writer,{'repeat':tag+g,'nested':other+g,'old':json.dumps(dict(row,ms=row['ms']+1)).encode(),
+                                        'cancel':b'C'}[case])
+                if case in ('closed','cancel'):
+                    if case=='closed':
+                        self.assertEqual(d.receive(self.reader,1,control=True),b'N')
+                    self.assertTrue(d.receive(self.reader,1,control=True).startswith(b'E'))
+                    self.assertFalse((self.proof/'sockets.json').exists())
+                    next_conn=self.request()
+                    self.assertNotEqual(d.receive(self.reader,1)[1:33],g)
+                    d.send(self.writer,tag+g)
+                    next_conn.close()
+                with self.assertRaises(ValueError):
+                    task.result(timeout=2)
+        finally:
+            if c is not None:
+                c.close()
+        self.assertFalse(list(self.proof.iterdir()) or list(self.viewer.iterdir()))
+
+    def test_wait_clock_is_for_the_first_gap_only(self):
+        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+            task=pool.submit(d.serve,*self.args,**self.kw)
+            self.assertEqual(d.receive(self.reader,1),b'R')
+            with self.request() as c:
+                g=d.receive(self.reader,1)[1:33]
+                for i in range(2):
+                    row=dict(grant=g.decode(),ms=d.approve.now(),ip='2001:db8::2',
+                             role='target',tcp=[41000],udp=[])
+                    d.send(self.writer,json.dumps(row).encode())
+                    if i==0:
+                        self.assertEqual(c.recv(33,socket.MSG_WAITALL),g+b'\n')
+                    self.assertTrue(d.receive(self.reader,1).startswith(b'A'))
+                    d.time.sleep(.005)
+                    d.send(self.writer,b'W'+g)
+                    if i==0:
+                        self.assertEqual(d.receive(self.reader,1).split()[0],b'W'+g)
+                with self.assertRaises(ValueError):
+                    task.result(timeout=2)
+        self.assertFalse(list(self.viewer.iterdir()) or list(self.proof.iterdir()))
+
+    def test_delayed_readiness_discards_stale_clock_and_sample(self):
+        # Exercise only the observation side. No grant or proof publication.
+        g=b'a'*32
+        def timestamp():
+            return str(d.approve.now()).encode()
+        for case in ('overrun','closed','late','wrong','ready','timeout'):
+            order=[]
+            events=[]
+            def observe():
+                order.append('sample')
+                return dict(ip='2001:db8::2',tcp=[41000],udp=[])
+            def hint(first,budget):
+                self.assertLessEqual(budget,.08)
+                order.append('hint')
+                if case=='overrun':
+                    d.time.sleep(.17)
+                return order.count('hint')==2 and case=='ready'
+            with self.subTest(case=case), concurrent.futures.ThreadPoolExecutor(1) as pool:
+                job=pool.submit(d.respond,self.reader,self.writer,observe,lambda:None,
+                                lambda k,v:events.append((k,v)),seconds=40,before_second=hint)
+                tx=self.args[-1]
+                rx=self.args[-2]
+                d.send(tx,b'R')
+                d.send(tx,b'G'+g+b' '+timestamp())
+                self.assertEqual(json.loads(d.receive(rx,1))['grant'],g.decode())
+                d.send(tx,b'A'+timestamp())
+                if case!='overrun':
+                    self.assertEqual(d.receive(rx,1),b'W'+g)
+                    self.assertEqual(order,['sample','hint'])
+                    if case=='closed':
+                        d.send(tx,b'N')
+                    else:
+                        d.send(tx,b'W'+(b'b'*32 if case=='wrong' else g)+b' '+timestamp())
+                        if case=='wrong':
+                            with self.assertRaises(ValueError):
+                                job.result(timeout=1)
+                            continue
+                if case in ('ready','timeout'):
+                    self.assertEqual(json.loads(d.receive(rx,1))['grant'],g.decode())
+                    self.assertEqual(order,['sample','hint','hint','sample'])
+                elif case=='late':
+                    self.assertEqual(json.loads(d.receive(rx,1))['grant'],g.decode())
+                    d.send(tx,b'A'+str(d.approve.now()-401).encode())
+                    self.assertEqual(d.receive(rx,1),b'C')
+                elif case=='overrun':
+                    self.assertEqual(d.receive(rx,1),b'C')
+                if case in ('closed','overrun'):
+                    self.assertEqual(order,['sample','hint'])
+                d.send(tx,b'E'+json.dumps(dict(age_ms=12,samples=order.count('sample'))).encode())
+                d.send(tx,b'X')
+                job.result(timeout=2)
+                self.assertEqual(events[-1][0],'closed')
+                stats=events[-1][1]
+                self.assertEqual(bool(stats.get('readiness_clock')),case!='overrun')
+                self.assertEqual(stats['channels_ready'],case=='ready')
+                self.assertEqual(stats.get('cancelled'),dict(overrun='control_late',closed='ended',
+                                                             late='control_late').get(case))
+
+    def test_readiness_needs_two_new_channels_and_a_host_socket(self):
+        server=ipaddress.IPv6Address('2001:db8::1')
+        first=dict(ip='2001:db8::2',tcp=[42000],udp=[],ice=dict(ip='2001:db8::3',udp=[41000]))
+        def tcp(n):
+            return NS(type=socket.SOCK_STREAM,status='ESTABLISHED',family=socket.AF_INET6,
+                      laddr=NS(ip=first['ip'],port=n),raddr=NS(ip=str(server),port=21116))
+        def udp(ip,port=41001):
+            return NS(type=socket.SOCK_DGRAM,family=socket.AF_INET6,laddr=NS(ip=ip,port=port),raddr=None)
+        rows=[tcp(42000),tcp(42001),udp('::'),udp('2001:db8::3',41000),udp(first['ip'])]
+        p=NS(is_running=lambda:True,net_connections=lambda _:rows)
+        self.assertFalse(d.await_channels(p,server,first,.007))
+        rows.append(tcp(42002))
+        self.assertFalse(d.await_channels(p,server,first,.007))
+        rows.append(udp('2001:db8::3'))
+        self.assertTrue(d.await_channels(p,server,first,.02))
+        self.assertFalse(d.await_channels(p,server,first,0))
+        p.is_running=lambda:False
+        with self.assertRaises(ValueError):
+            d.await_channels(p,server,first,.02)
+
+    def test_readiness_is_not_proof_and_runs_once_before_sampling(self):
+        ready, closed = threading.Event(), threading.Event()
+        order=[]
+        def event(kind,stats):
+            if kind=='ready':
+                ready.set()
+            if kind=='closed':
+                closed.set()
+        def observe():
+            order.append('sample')
+            return dict(ip='2001:db8::2',tcp=[41000],udp=[])
+        def hint(first,budget):
+            order.append('hint')
+            self.assertLessEqual(budget,.08)
+            self.assertNotIn('grant',first)
+            return True
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            broker=pool.submit(d.serve,*self.args,**self.kw)
+            peer=pool.submit(d.respond,self.reader,self.writer,observe,lambda:None,event,seconds=45,before_second=hint)
+            try:
+                self.assertTrue(ready.wait(2))
+                c=self.request()
+                self.assertEqual(len(c.recv(33,socket.MSG_WAITALL)),33)
+                end=d.time.monotonic()+1
+                while len(order)<4 and d.time.monotonic()<end:
+                    d.time.sleep(.005)
+                self.assertEqual(order[:4],['sample','hint','sample','sample'])
+                self.assertEqual(order.count('hint'),1)
+                proof=json.loads((self.proof/'sockets.json').read_bytes())
+                self.assertEqual(proof['target_udp'],[])
+                self.assertEqual(proof['target_tcp'],['[2001:db8::2]:41000'])
+                c.close()
+                self.assertTrue(closed.wait(1))
+            finally:
+                os.close(self.writer)
+                self.fds.remove(self.writer)
+                broker.result(timeout=3)
+                os.close(self.args[-1])
+                self.fds.remove(self.args[-1])
+                with self.assertRaises(EOFError):
+                    peer.result(timeout=3)
 
     def test_os_selected_host_requires_one_interface_and_exact_unconnected_bind(self):
         reg, alt, server = map(ipaddress.IPv6Address, ['2001:db8::2','2001:db8::3','2001:db8::5'])

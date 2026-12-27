@@ -144,6 +144,34 @@ marks a forwarded second-address host candidate, not a working media path.
 `ice_target_address_denied` and `ice_target_channel_denied` are bounded,
 address-free diagnostics.
 
+The control protocol requires matching versions on both sides. After an
+acknowledged publication only, a delayed ACK (151–400 ms local minus remote)
+can trigger one `T<grant>` time challenge on that same authenticated pipe.
+The response names that grant and gives the publisher's **current** time;
+the old timing reference is discarded. It is not a second ACK or a proof.
+Require a new clock check in the original -120…150 ms range and a new sample
+taken after the challenge. This shares the original 650 ms receive deadline
+and never republishes sockets, changes the original grant, re-stamps an
+observation, or adds to hbbs's 240 ms socket wait. A closed receipt returns
+`N` and withdraws. The initial offer, a repeated late ACK and slow samples
+have no recovery path within that exchange.
+
+An optional local `before_second` hook checks readiness only in the first
+gap, after ACK 1 and before taking sample 2. The first receipt starts offer
+verification; immediately re-sampling the original registration often misses
+both new TCP channels. Look for two new stock answer/trickle connections and
+a new explicit host UDP bind. Each slice lasts at most 80 ms with a smaller
+budget for clock skew. When the first slice sees no such sockets, one
+`W<grant>` clock check can precede a second slice. `W` is accepted only
+after exactly one publication and never nested with `T`. Neither request
+extends the 650 ms receive deadline. A late first ACK skips readiness waits.
+
+Recheck the control age at the end of each slice. Never forward a hint or
+any socket row seen while waiting. Take a new sample after readiness or
+timeout, timestamped before observation. A stale clock, a closed receipt,
+or a missed sample never authorizes new data. The grant, authenticated
+login, process, exact addresses, ports, and hbbs deadlines are unchanged.
+
 `C` on the private sample pipe cancels a round that missed the control clock
 or sampling bound, never authorizes it. Only after cleanup and `E` may the
 same delegation consider a fresh request. No retry of a sample, extension
