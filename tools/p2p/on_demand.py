@@ -29,16 +29,20 @@ def send(fd, message):
     require(len(data) <= 4096 and os.write(fd, data) == len(data))
 
 
-def receive(fd, timeout):
+def receive(fd, timeout, *, control=False):
     end = time.monotonic() + timeout
     buf = b''
     while not buf.endswith(b'\n'):
-        require(select.select([fd], [], [], max(0, end - time.monotonic()))[0])
-        data = os.read(fd, 4096)
+        remaining = end - time.monotonic()
+        require(remaining > 0 and select.select([fd], [], [], remaining)[0])
+        # E (cleanup) can immediately precede G (next offer) or X (expiry)
+        # on a stream. Read exactly one short command. Observations in the
+        # other direction must still be lockstep: no queued sample batch.
+        data = os.read(fd, 1 if control else 4096)
         if not data:
             raise EOFError
         buf += data
-        require(len(buf) <= 4096 and b'\n' not in buf[:-1])
+        require(len(buf) <= (256 if control else 4096) and b'\n' not in buf[:-1])
     return buf[:-1]
 
 
@@ -181,11 +185,11 @@ def serve(root, viewer, reviewed, review, port, rx, tx, *, seconds, expected_pid
 def respond(rx, tx, observe, check_live, notify, *, seconds):
     """Recipient side. Timestamp before sampling, never refresh a queued row."""
     end = time.monotonic() + seconds + 10
-    require(receive(rx, 8) == b'R')
+    require(receive(rx, 8, control=True) == b'R')
     notify('ready', {})
     grant = None
     while time.monotonic() < end:
-        msg = receive(rx, 14 if grant is None else 2)
+        msg = receive(rx, 14 if grant is None else 2, control=True)
         if msg == b'X' and grant is None:
             return
         if msg == b'P' and grant is None:

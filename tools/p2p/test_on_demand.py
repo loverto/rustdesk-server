@@ -45,6 +45,49 @@ class DemandTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 d.serve(*self.args, **dict(self.kw, **{k:value}))
 
+    def test_adjacent_close_next_offer_and_expiry_are_framed(self):
+        first=b'E{"samples":1,"age_ms":12}\n'
+        offer=b'G'+b'a'*32+b' 15000\n'
+        os.write(self.args[-1],first+offer+first+b'X\n')
+        for line in [first,offer,first,b'X\n']:
+            self.assertEqual(d.receive(self.reader,1,control=True),line[:-1])
+
+    def test_witness_batches_still_rejected(self):
+        os.write(self.writer,b'{}\n{}\n')
+        with self.assertRaises(ValueError):
+            d.receive(self.args[-2],1)
+
+    def test_cancelled_waiter_never_reuses_current_exchange(self):
+        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+            task=pool.submit(d.serve,*self.args,**self.kw)
+            self.assertEqual(d.receive(self.reader,2),b'R')
+            first=self.request()
+            msg=d.receive(self.reader,2)
+            grant=msg[1:33].decode()
+            def sample():
+                data=dict(grant=grant,role='target',ip='2001:db8::2',
+                          ms=d.approve.now(),tcp=[41000],udp=[])
+                d.send(self.writer,json.dumps(data).encode())
+            sample()
+            self.assertEqual(first.recv(33,socket.MSG_WAITALL),grant.encode()+b'\n')
+            self.assertTrue(d.receive(self.reader,2).startswith(b'A'))
+            cancelled=self.request()
+            cancelled.close()
+            first.close()
+            d.time.sleep(.005)
+            sample()
+            self.assertTrue(d.receive(self.reader,2,control=True).startswith(b'E'))
+            next_conn=self.request()
+            next_offer=d.receive(self.reader,2,control=True)
+            self.assertTrue(next_offer.startswith(b'G'))
+            self.assertNotEqual(next_offer[1:33].decode(),grant)
+            os.close(self.writer)
+            self.fds.remove(self.writer)
+            with self.assertRaises(EOFError):
+                task.result(timeout=2)
+            self.assertEqual(next_conn.recv(1),b'')
+        self.assertFalse(list(self.proof.iterdir()) or list(self.viewer.iterdir()))
+
     def test_previous_approval_not_overwritten(self):
         for name in ('grant.json', 'request.json', 'request.sock', 'sockets.json'):
             p = self.proof/name
